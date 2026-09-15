@@ -192,7 +192,9 @@ class LLMService:
         # ── 3d. Return final dictionary ───────────
         response_dict: dict[str, Any] = {
             "answer": full_generated_text,
-            "citations": used_citations
+            "citations": used_citations,
+            "domain": domain,
+            "response_mode": response_mode,
         }
         
         if settings.RETURN_CONTEXT_CHUNKS:
