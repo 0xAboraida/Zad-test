@@ -1,0 +1,13 @@
+fastapi>=0.100.0,<0.113.0
+uvicorn>=0.22.0
+httpx>=0.24.0
+beautifulsoup4>=4.12.0
+python-dotenv>=1.0.0
+qdrant-client>=1.6.0
+sentence-transformers>=2.2.2
+huggingface_hub
+pydantic>=2.0
+pymongo>=4.0.0
+motor>=3.0.0
+lxml
+rank-bm25
