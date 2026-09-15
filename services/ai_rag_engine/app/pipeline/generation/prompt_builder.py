@@ -147,10 +147,10 @@ def build_prompt(
         system_prompt_template = get_prompt_for_domain(domain)
     else:
         from services.ai_rag_engine.app.pipeline.generation.prompts.base import (
-            BASE_PROMPT_INSTRUCTION,
+            CONCISE_BASE_PROMPT_INSTRUCTION,
         )
 
-        system_prompt_template = BASE_PROMPT_INSTRUCTION
+        system_prompt_template = CONCISE_BASE_PROMPT_INSTRUCTION
 
     # 3. Add response mode directive
     mode_directive = MODE_INSTRUCTIONS.get(response_mode, MODE_INSTRUCTIONS["student"])
