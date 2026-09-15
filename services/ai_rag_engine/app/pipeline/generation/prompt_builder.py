@@ -9,8 +9,8 @@ Flow:
     3. Injection: Injects the formatted context string and the user's query into the template.
 
 Why a Prompt Builder?
-    It keeps the `llm_service` clean from massive strings and formatting logic. 
-    It also ensures that we only inject the `content` (normalized text without diacritics) 
+    It keeps the `llm_service` clean from massive strings and formatting logic.
+    It also ensures that we only inject the `content` (normalized text without diacritics)
     into the LLM context for faster generation, rather than sending the heavy `original_content`.
 """
 
@@ -30,13 +30,13 @@ def build_context_string(parents: List[RetrievedParent]) -> str:
 
     for i, parent in enumerate(parents, start=1):
         metadata = parent.metadata or {}
-        book_title  = str(metadata.get("book_title") or "غير معروف")
-        author      = str(metadata.get("author") or "غير معروف")
-        part        = str(metadata.get("part") or "")
-        page_id     = str(metadata.get("page_id") or "")
+        book_title = str(metadata.get("book_title") or "غير معروف")
+        author = str(metadata.get("author") or "غير معروف")
+        part = str(metadata.get("part") or "")
+        page_id = str(metadata.get("page_id") or "")
         domain_name = str(metadata.get("domain") or "")
-        madhhab     = str(metadata.get("madhhab") or "")
-        
+        madhhab = str(metadata.get("madhhab") or "")
+
         raw_hierarchy = metadata.get("hierarchy", "")
         if isinstance(raw_hierarchy, list):
             hierarchy_str = " > ".join(str(h) for h in raw_hierarchy if h)
@@ -48,7 +48,8 @@ def build_context_string(parents: List[RetrievedParent]) -> str:
         context_parts.append(
             f"--- المصدر {i} ---\n"
             f"القسم: {domain_name} | المذهب: {madhhab}"
-            + (f" | التوثيق/الباب: {hierarchy_str}" if hierarchy_str else "") + "\n"
+            + (f" | التوثيق/الباب: {hierarchy_str}" if hierarchy_str else "")
+            + "\n"
             f"الكتاب: {book_title} | المؤلف: {author}\n"
             f"الجزء: {part} | الصفحة: {page_id}\n"
             f"النص:\n{parent.content}\n"
@@ -58,24 +59,30 @@ def build_context_string(parents: List[RetrievedParent]) -> str:
 
 
 MODE_INSTRUCTIONS = {
-    "simple": (
-        "\n\n[أسلوب الإجابة: مبسط وواضح]\n"
-        "أجب بلغة عربية سهلة ومباشرة تناسب غير المتخصص في العلوم الشرعية. "
-        "ابدأ بالحكم أو الجواب الذي يطلبه السائل بوضوح، ثم وضّح السبب أو الدليل باختصار إذا كان ذلك مفيدًا لفهم الإجابة. "
-        "بسّط المصطلحات الشرعية والفقهية عند الحاجة، ولا تستخدم المصطلحات المتخصصة أو التفصيلات والخلافات إلا إذا كانت ضرورية للإجابة عن السؤال."
-    ),
-    "summary": (
-        "\n\n[أسلوب الإجابة: مختصر ومباشر]\n"
-        "قدّم خلاصة الجواب بأقل قدر من الكلام دون الإخلال بالمعنى. "
-        "ابدأ بالنقطة الأساسية مباشرة، واحذف المقدمات والتفصيلات التي لا يحتاجها السائل. "
-        "استخدم نقاطًا مختصرة فقط عندما تساعد على تنظيم الإجابة، ولا تجعل عدد النقاط أو شكلها ثابتًا إذا لم يكن ذلك مناسبًا للسؤال."
-    ),
-    "student": "",  # الـ Prompt الأصلي لكل مجال (فقه، سيرة، تفسير...) مصمم بطبعه لطالب العلم (موسع وتأصيلي)
+    # 1. طالب العلم (الموسّع / الأصلي) - يترك فارغاً لأنه يستند إلى prompt المجال الأصلي المصمم للتأصيل والمقارنة بين المذاهب
+    "student": "",
+    # 2. طالب العلم (الموجز)
     "student_concise": (
-        "\n\n[أسلوب الإجابة: تأصيلي موجز لطالب العلم]\n"
-        "أجب بأسلوب علمي شرعي رصين ومحرر محتفظاً بالدقة والمصطلحات الشرعية ومصادر التوثيق، "
-        "ولكن اقتصر على تحرير المسألة مباشرة وإيراد القول الراجح والدليل الأساسي باختصار، ودون استرسال في الخلافات الاستطرادية."
-    )
+        "\n\n[تعليمات صارمة لأسلوب الإجابة: طالب علم - موجز]\n"
+        "• التزم بالصياغة العلمية الشرعية الرصينة والدقيقة واستخدام المصطلحات الشرعية المعتمدة مع توثيق المصادر.\n"
+        "• اذكر تحرير المسألة مباشرة والقول الراجح والدليل الأساسي فقط.\n"
+        "• يُمنع تماماً الاسترسال في استعراض المذاهب المختلفة أو الآراء الضعيفة أو الهوامش الفقهية الجانبية.\n"
+        "• احرص على أن تكون الإجابة مركزة ومحررة علمياً دون إيجاز مخل."
+    ),
+    # 3. الشرح العامي الميسّر (لعموم الناس)
+    "simple": (
+        "\n\n[تعليمات صارمة لأسلوب الإجابة: الشرح العامي الميسّر]\n"
+        "• أجب بلغة عربية ميسرة وواضحة ومباشرة يفهمها عموم الناس وغير المتخصصين في العلوم الشرعية.\n"
+        "• اشرح الحكم أو الجواب الشرعي بأسلوب سلس وممتع مع بيان السبب والحكمة بشكل مبسط واستعمل الأمثلة للتوضيح إذا أردت.\n"
+        "• تجنّب كلياً ذكر خلافات المذاهب أو استخدام المصطلحات الفقهية المعقدة دون توضيحها."
+    ),
+    # 4. الإجابة المتوازنة الكافية (الرد السريع المباشر - Default)
+    "summary": (
+        "\n\n[تعليمات صارمة لأسلوب الإجابة: الإجابة الكافية المباشرة]\n"
+        "• قدّم إجابة متوازنة، وافية، وكافية تجيب عن سؤال السائل بشكل مباشر ومستوفٍ دون تفصيل مذهبي مطول.\n"
+        "• اذكر الحكم الشرعي والسبب الأساسي بالقول الراجح كفقرة متماسكة وطبيعية (كإجابة عالم شرعي شفاهية مباشرة للسائل).\n"
+        "• لا تجعل الإجابة نقاطاً تلخيصية جافة، ولا تدخل في تفاصيل المذاهب والاستطرادات الجانبية."
+    ),
 }
 
 
@@ -86,11 +93,15 @@ def build_prompt(
     response_mode: str = "student",
 ) -> str:
     """
-    Retrieves the domain-specific prompt template and injects context, query, and response_mode instructions.
+    Retrieves the system prompt template and injects context, query, and response_mode instructions.
+
+    - For 'student' mode: loads domain-specific prompt template (e.g. Fiqh madhhab comparison).
+    - For other modes ('student_concise', 'simple', 'summary'): uses BASE_PROMPT_INSTRUCTION
+      directly with the mode directive to prevent domain-prompt conflicts.
 
     Args:
         query: The user's question.
-        domain: The domain (e.g., 'فقه', 'السيرة') to load the correct prompt template.
+        domain: The domain (e.g., 'فقه', 'السيرة') to load the correct prompt template (for 'student' mode).
         parents: The retrieved documents to be formatted as context.
         response_mode: 'student', 'student_concise', 'simple', or 'summary'.
 
@@ -131,8 +142,15 @@ def build_prompt(
     else:
         full_context = build_context_string(parents)
 
-    # 2. Get the prompt template for the specific domain
-    system_prompt_template = get_prompt_for_domain(domain)
+    # 2. Select prompt template based on response_mode
+    if response_mode == "student":
+        system_prompt_template = get_prompt_for_domain(domain)
+    else:
+        from services.ai_rag_engine.app.pipeline.generation.prompts.base import (
+            BASE_PROMPT_INSTRUCTION,
+        )
+
+        system_prompt_template = BASE_PROMPT_INSTRUCTION
 
     # 3. Add response mode directive
     mode_directive = MODE_INSTRUCTIONS.get(response_mode, MODE_INSTRUCTIONS["student"])
