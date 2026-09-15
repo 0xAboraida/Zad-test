@@ -170,7 +170,7 @@ class PipelineOrchestrator:
                 if session_id:
                     await memory_service.add_interaction(session_id, query, apology_msg)
                 
-                return {"answer": apology_msg, "citations": {}}
+                return {"answer": apology_msg, "citations": {}, "domain": domain, "response_mode": response_mode}
 
             ambiguous_questions = [q for q in preprocessing_result.questions if q.is_ambiguous]
             if ambiguous_questions:
@@ -180,7 +180,7 @@ class PipelineOrchestrator:
                 if session_id:
                     await memory_service.add_interaction(session_id, query, clarification_msg)
                 
-                return {"answer": clarification_msg, "citations": {}}
+                return {"answer": clarification_msg, "citations": {}, "domain": domain, "response_mode": response_mode}
             
             logger.info(f"      [Guardrail] Passed. Query is safe and clear.")
             logger.info("-" * 70)
@@ -267,7 +267,7 @@ class PipelineOrchestrator:
                     if session_id:
                         await memory_service.add_interaction(session_id, query, apology_msg)
                     
-                    return {"answer": apology_msg, "citations": {}}
+                    return {"answer": apology_msg, "citations": {}, "domain": domain, "response_mode": response_mode}
 
                 logger.info("-" * 70)
             
