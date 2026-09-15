@@ -11,3 +11,16 @@ pymongo>=4.0.0
 motor>=3.0.0
 lxml
 rank-bm25
+pydantic-settings
+langchain_core
+langchain>=0.1.0
+langchain-core
+langchain-community
+langchain-openai
+langchain-google-genai
+langchain-groq
+redis
+openai
+groq
+FlagEmbedding
+python-multipart
