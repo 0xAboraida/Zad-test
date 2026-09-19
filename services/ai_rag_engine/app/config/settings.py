@@ -141,7 +141,7 @@ class Settings(BaseSettings):
     FALLBACK_PROVIDER: str = os.getenv("FALLBACK_PROVIDER", "groq")
     OPENAI_API_KEY: str = os.getenv("OPENAI_API_KEY", "")
     GROQ_API_KEY: str = os.getenv("GROQ_API_KEY", "")
-    FALLBACK_MODEL_NAME: str = os.getenv("FALLBACK_MODEL_NAME", "llama-3.3-70b-versatile")
+    FALLBACK_MODEL_NAME: str = os.getenv("FALLBACK_MODEL_NAME", "llama-3.1-8b-instant")
 
     # ── Application Constants ────────────────────────────────────────────────
     SUPPORTED_DOMAINS: list[str] = [
