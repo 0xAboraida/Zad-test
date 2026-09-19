@@ -15,7 +15,7 @@ Why a Memory Service?
     while the local fallback ensures the system remains functional during local development 
     or Redis outages without crashing.
 """
-
+import os
 import json
 import logging
 import redis.asyncio as redis
