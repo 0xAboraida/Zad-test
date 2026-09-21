@@ -42,9 +42,7 @@ class DomainClassifier:
         for key in all_keys:
             llm = ChatGoogleGenerativeAI(
                 model=settings.LLM_MODEL_NAME,
-                temperature=0.0,
                 google_api_key=key,
-                max_retries=0,
                 safety_settings={
                     HarmCategory.HARM_CATEGORY_HARASSMENT: HarmBlockThreshold.BLOCK_NONE,
                     HarmCategory.HARM_CATEGORY_HATE_SPEECH: HarmBlockThreshold.BLOCK_NONE,
@@ -76,7 +74,7 @@ class DomainClassifier:
 - التاريخ
 - علوم اللغة
 
-إذا احتمل السؤال أكثر من مجال اختر الأقرب. إذا لم تعرف اختر فقه."""),
+إذا احتمل السؤال أكثر من مجال اختر الأقرب. إذا لم تعرف اختر الحديث."""),
             HumanMessage(content=query)
         ]
 
@@ -92,7 +90,7 @@ class DomainClassifier:
                 domain = result.domain
                 
                 if domain not in settings.SUPPORTED_DOMAINS:
-                    domain = "فقه"
+                    domain = "الحديث"
                     
                 return domain
             except Exception as e:
@@ -100,5 +98,5 @@ class DomainClassifier:
                 logger.debug(f"[DomainClassifier] Key index {current_idx} failed (Attempt {i+1}): {e}")
                 continue
                 
-        logger.error("[DomainClassifier] All keys failed. Defaulting to 'فقه'.")
-        return "فقه"
+        logger.error("[DomainClassifier] All keys failed. Defaulting to 'الحديث'.")
+        return "الحديث"
