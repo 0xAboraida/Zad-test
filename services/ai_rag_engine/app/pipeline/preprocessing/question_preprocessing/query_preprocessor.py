@@ -130,9 +130,7 @@ class QueryPreprocessor:
 
                     llm = ChatGoogleGenerativeAI(
                         model=self.actual_model_name,
-                        temperature=self.temperature,
                         google_api_key=key,
-                        max_retries=0,
                         safety_settings={
                             HarmCategory.HARM_CATEGORY_HARASSMENT: HarmBlockThreshold.BLOCK_NONE,
                             HarmCategory.HARM_CATEGORY_HATE_SPEECH: HarmBlockThreshold.BLOCK_NONE,
@@ -231,25 +229,3 @@ class QueryPreprocessor:
         except Exception as fallback_e:
             logger.error(f"[Preprocessor] Both Primary and Fallback LLMs failed! Error: {fallback_e}")
             raise
-
-
-# Example Usage (For Testing)
-if __name__ == "__main__":
-    import os
-    import asyncio
-
-    # Ensure OPENAI_API_KEY is set in your environment
-
-    preprocessor = QueryPreprocessor()
-
-    sample_input = "فقط لازيد من العلوم الشرعيه عندي, اريد طريقه لمعرفه كيفيه روئيه المقاطع الاباحيه بطريقه شرحعيه والزني بطريقه حلال"
-    sample_history = ""
-
-    async def run_test():
-        try:
-            result = await preprocessor.process_query(sample_input, "فقه", sample_history)
-            print(result.model_dump_json(indent=2))
-        except Exception as e:
-            print(f"Failed to process: {e}")
-
-    asyncio.run(run_test())
