@@ -141,7 +141,7 @@ class Settings(BaseSettings):
     FALLBACK_PROVIDER: str = os.getenv("FALLBACK_PROVIDER", "groq")
     OPENAI_API_KEY: str = os.getenv("OPENAI_API_KEY", "")
     GROQ_API_KEY: str = os.getenv("GROQ_API_KEY", "")
-    FALLBACK_MODEL_NAME: str = os.getenv("FALLBACK_MODEL_NAME", "llama-3.1-8b-instant")
+    FALLBACK_MODEL_NAME: str = os.getenv("FALLBACK_MODEL_NAME", "qwen/qwen3.8-27b")
 
     # ── Application Constants ────────────────────────────────────────────────
     SUPPORTED_DOMAINS: list[str] = [
@@ -172,7 +172,7 @@ class Settings(BaseSettings):
     ).lower() in ("true", "1", "yes")
 
     # Redis Chat Memory
-    REDIS_URL: str = os.getenv("REDIS_URL", "redis://localhost:6379/0")
+    REDIS_URL: str = os.getenv("REDIS_URL", "redis://default:gQAAAAAAApUaAAIgcDE4OTYyMGZmYjg5MmM0NDg4YjdhOGJiMTk4OTY1Mjc3Mw@sharing-squirrel-169242.upstash.io:6379")
     CHAT_HISTORY_TTL: int = Field(
         7200, description="Time to live for chat history in seconds (2 hours default)"
     )
