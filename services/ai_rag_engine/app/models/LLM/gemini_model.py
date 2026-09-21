@@ -14,9 +14,6 @@ class GeminiLLMModel(LLMModel):
             model=settings.LLM_MODEL_NAME,
             google_api_key=api_key,
             streaming=True,
-            temperature=settings.LLM_TEMPERATURE,
-            max_output_tokens=8192,
-            max_retries=0,
             safety_settings={
                 HarmCategory.HARM_CATEGORY_HARASSMENT: HarmBlockThreshold.BLOCK_NONE,
                 HarmCategory.HARM_CATEGORY_HATE_SPEECH: HarmBlockThreshold.BLOCK_NONE,
