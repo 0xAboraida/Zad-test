@@ -107,6 +107,11 @@ class Settings(BaseSettings):
     LLM_MODEL_NAME: str = os.getenv("LLM_MODEL_NAME", "gemini-3.6-flash")
     LLM_TEMPERATURE: float = float(os.getenv("LLM_TEMPERATURE", "0.3"))
 
+    # ── Mistral Official API ──────────────────────────────────────────────────
+    MISTRAL_API_KEY: str = os.getenv("MISTRAL_API_KEY", "")
+    MISTRAL_BASE_URL: str = os.getenv("MISTRAL_BASE_URL", "https://api.mistral.ai/v1")
+    MISTRAL_MODEL_NAME: str = os.getenv("MISTRAL_MODEL_NAME", "ministral-8b-latest")
+
     # ── RAG Pipeline Tuning ──────────────────────────────────────────────────
     # Number of final parent documents sent to the LLM when there is a single query
     RAG_SINGLE_QUERY_PARENT_TOP_K: int = Field(7)
