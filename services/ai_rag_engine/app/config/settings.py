@@ -103,6 +103,10 @@ class Settings(BaseSettings):
     SQLITE_DB_PATH: str = os.getenv("SQLITE_DB_PATH", "")
 
     # ── LLM ──────────────────────────────────────────────────────────────────
+    PRIMARY_PROVIDER: str = os.getenv("PRIMARY_PROVIDER", "mistral").lower()
+    FALLBACK_PROVIDER: str = os.getenv("FALLBACK_PROVIDER", "gemini").lower()
+
+    # ── GOOGLE ──────────────────────────────────────────────────────────────────
     GOOGLE_API_KEYS: str = os.getenv("GOOGLE_API_KEYS", "")
     LLM_MODEL_NAME: str = os.getenv("LLM_MODEL_NAME", "gemini-3.6-flash")
     LLM_TEMPERATURE: float = float(os.getenv("LLM_TEMPERATURE", "0.3"))
@@ -111,6 +115,16 @@ class Settings(BaseSettings):
     MISTRAL_API_KEY: str = os.getenv("MISTRAL_API_KEY", "")
     MISTRAL_BASE_URL: str = os.getenv("MISTRAL_BASE_URL", "https://api.mistral.ai/v1")
     MISTRAL_MODEL_NAME: str = os.getenv("MISTRAL_MODEL_NAME", "ministral-8b-latest")
+
+    # ── OPENAI GITHUB ────────────────────────────────────────────────
+    OPENAI_API_KEY: str = os.getenv("OPENAI_API_KEY", "")
+
+    # ── GROQ ──────────────────────────────────────────────────────────────────
+    GROQ_API_KEY: str = os.getenv("GROQ_API_KEY", "")
+    FALLBACK_MODEL_NAME: str = os.getenv("FALLBACK_MODEL_NAME", "qwen/qwen3.8-27b")
+
+    # ── FALLBACK_PROVIDER ──────────────────────────────────────────────────────────────────
+    FALLBACK_PROVIDER: str = os.getenv("FALLBACK_PROVIDER", "groq")
 
     # ── RAG Pipeline Tuning ──────────────────────────────────────────────────
     # Number of final parent documents sent to the LLM when there is a single query
@@ -142,11 +156,6 @@ class Settings(BaseSettings):
     RETURN_CITATION_CONTENT: bool = Field(False)
     VERBOSE_RETRIEVAL_LOGS: bool = Field(False)
 
-    # ── Fallback LLM Settings ────────────────────────────────────────────────
-    FALLBACK_PROVIDER: str = os.getenv("FALLBACK_PROVIDER", "groq")
-    OPENAI_API_KEY: str = os.getenv("OPENAI_API_KEY", "")
-    GROQ_API_KEY: str = os.getenv("GROQ_API_KEY", "")
-    FALLBACK_MODEL_NAME: str = os.getenv("FALLBACK_MODEL_NAME", "qwen/qwen3.8-27b")
 
     # ── Application Constants ────────────────────────────────────────────────
     SUPPORTED_DOMAINS: list[str] = [
