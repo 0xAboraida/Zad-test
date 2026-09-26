@@ -31,12 +31,18 @@ for parent in [current_dir] + list(current_dir.parents):
 if project_root is None:
     project_root = Path("/app")
 
+zad_ai_env = Path(r"E:\AI\AI-Code\ML Codes\Graduation Project Zad\Zad-AI\services\ai_rag_engine\.env")
+
 if project_root:
     env_path = project_root / "services" / "ai_rag_engine" / ".env"
     if env_path.exists():
-        load_dotenv(dotenv_path=env_path, override=False)
+        load_dotenv(dotenv_path=env_path, override=True)
+    elif zad_ai_env.exists():
+        load_dotenv(dotenv_path=zad_ai_env, override=True)
     else:
         load_dotenv()
+elif zad_ai_env.exists():
+    load_dotenv(dotenv_path=zad_ai_env, override=True)
 else:
     load_dotenv()
 
@@ -103,13 +109,13 @@ class Settings(BaseSettings):
     SQLITE_DB_PATH: str = os.getenv("SQLITE_DB_PATH", "")
 
     # ── LLM ──────────────────────────────────────────────────────────────────
-    PRIMARY_PROVIDER: str = os.getenv("PRIMARY_PROVIDER", "mistral").lower()
-    FALLBACK_PROVIDER: str = os.getenv("FALLBACK_PROVIDER", "gemini").lower()
+    PRIMARY_PROVIDER: str = os.getenv("PRIMARY_PROVIDER", "gemini").lower()
+    FALLBACK_PROVIDER: str = os.getenv("FALLBACK_PROVIDER", "groq").lower()
 
     # ── GOOGLE ──────────────────────────────────────────────────────────────────
     GOOGLE_API_KEYS: str = os.getenv("GOOGLE_API_KEYS", "")
     LLM_MODEL_NAME: str = os.getenv("LLM_MODEL_NAME", "gemini-3.6-flash")
-    LLM_TEMPERATURE: float = float(os.getenv("LLM_TEMPERATURE", "0.3"))
+    LLM_TEMPERATURE: float = float(os.getenv("LLM_TEMPERATURE", "0.2"))
 
     # ── Mistral Official API ──────────────────────────────────────────────────
     MISTRAL_API_KEY: str = os.getenv("MISTRAL_API_KEY", "")
@@ -121,10 +127,8 @@ class Settings(BaseSettings):
 
     # ── GROQ ──────────────────────────────────────────────────────────────────
     GROQ_API_KEY: str = os.getenv("GROQ_API_KEY", "")
+    GROQ_MODEL_NAME: str = os.getenv("GROQ_MODEL_NAME", "qwen/qwen3.8-27b")
     FALLBACK_MODEL_NAME: str = os.getenv("FALLBACK_MODEL_NAME", "qwen/qwen3.8-27b")
-
-    # ── FALLBACK_PROVIDER ──────────────────────────────────────────────────────────────────
-    FALLBACK_PROVIDER: str = os.getenv("FALLBACK_PROVIDER", "groq")
 
     # ── RAG Pipeline Tuning ──────────────────────────────────────────────────
     # Number of final parent documents sent to the LLM when there is a single query

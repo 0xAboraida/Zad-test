@@ -58,7 +58,10 @@ import datetime
 from services.ai_rag_engine.app.pipeline.preprocessing.question_preprocessing.query_preprocessor import (
     QueryPreprocessor,
 )
-from services.ai_rag_engine.app.pipeline.preprocessing.domain_classifier import DomainClassifier
+from services.ai_rag_engine.app.pipeline.preprocessing.domain_classifier import (
+    DomainClassifier,
+    ZadClassifier,
+)
 from services.ai_rag_engine.app.pipeline.retrieval.retrieval_service import (
     retrieval_service,
 )
@@ -70,6 +73,7 @@ logger = logging.getLogger(__name__)
 
 class PipelineOrchestrator:
     def __init__(self):
+        self.classifier = ZadClassifier()
         self.preprocessor = QueryPreprocessor()
         self.retrieval_service = retrieval_service
         self.llm_service = llm_service
@@ -102,32 +106,55 @@ class PipelineOrchestrator:
             logger.info(f"      {TIMER_TAG} Memory Retrieval took {time.time() - mem_start:.2f}s")
             logger.info("-" * 70)
 
-            # Step 1.5: Domain Detection
-            # If FORCE_DOMAIN_DETECTION is True, or domain is auto, we run the classifier
-            if settings.FORCE_DOMAIN_DETECTION or domain == "auto":
-                logger.info(f"{ORCH_TAG} [STEP 1.5] DOMAIN CLASSIFICATION")
-                
-                clf_start = time.time()
-                classifier = DomainClassifier()
-                detected_domain = await classifier.detect_domain(query)
-                
-                if settings.FORCE_DOMAIN_DETECTION:
-                    logger.info(f"      {PREP_TAG} Force Domain Detection is ON.")
-                    logger.info(f"      {PREP_TAG} User choice: '{domain}' | LLM choice: '{detected_domain}'")
-                    if domain == "auto":
-                        domain = detected_domain
-                        logger.info(f"      {PREP_TAG} Proceeding with LLM choice: {domain}")
-                    else:
-                        logger.info(f"      {PREP_TAG} Proceeding with User choice: {domain}")
-                else:
-                    domain = detected_domain
-                    logger.info(f"      {PREP_TAG} Auto-detected domain: {domain}")
-                
-                logger.info(f"      {TIMER_TAG} Domain Classification took {time.time() - clf_start:.2f}s")
-                logger.info("-" * 70)
+            # Step 1.5: Rapid Intent & Domain Classification (ZadClassifier)
+            logger.info(f"{ORCH_TAG} [STEP 1.5] RAPID INTENT & DOMAIN CLASSIFICATION")
+            clf_start = time.time()
+            classification = await self.classifier.classify_query(query=query, chat_history=chat_history)
+            clf_time = time.time() - clf_start
+            logger.info(f"      {PREP_TAG} Detected Intent: '{classification.intent}' | Domain: '{classification.domain}' (took {clf_time:.2f}s)")
 
-            # Step 2: Query Preprocessing
-            logger.info(f"{ORCH_TAG} [STEP 2] INTENT CLASSIFICATION & METADATA EXTRACTION")
+            # Instant Short-Circuit Routing for Non-Scientific queries:
+            if classification.intent in ["GREETING", "APP_CAPABILITIES", "CATALOG_INQUIRY", "OUT_OF_SCOPE", "AMBIGUOUS"]:
+                logger.info(f"      {PREP_TAG} Fast Path Triggered for Intent='{classification.intent}'. Returning direct response without RAG.")
+                
+                if classification.intent == "CATALOG_INQUIRY":
+                    from services.ai_rag_engine.app.pipeline.preprocessing.catalog_manager import catalog_manager
+                    direct_msg = await catalog_manager.answer_inquiry(query=query, chat_history=chat_history)
+                else:
+                    direct_msg = classification.direct_response
+                    if not direct_msg:
+                        if classification.intent == "GREETING":
+                            direct_msg = "أهلاً بك وسهلاً في منصة زاد للعلوم الشرعية. كيف يمكنني مساعدتك في مسائلك وبحوثك العلمية اليوم؟"
+                        elif classification.intent == "APP_CAPABILITIES":
+                            direct_msg = "أنا 'زاد'، مساعد ذكي متخصص في العلوم الشرعية الإسلامية، أعتمد على أمهات كتب التراث المعتمدة في الفقه، والعقيدة، والتفسير، والحديث، والسيرة، وتاريخ المسلمين وعلوم العربية، وأوثق إجاباتي من مصادرها الأصلية."
+                        elif classification.intent == "OUT_OF_SCOPE":
+                            direct_msg = "أعتذر منك، أنا مساعد متخصص حصراً في العلوم الشرعية والتراث الإسلامي، ولا أستطيع الإجابة عن الموضوعات العامة أو التقنية والدنيوية الخارجة عن هذا التخصص."
+                        else:  # AMBIGUOUS
+                            direct_msg = "سؤالك غير واضح أو تنقصه بعض التفاصيل. أرجو منك توضيح مسألتك أو ذكر مزيد من التفاصيل لأتمكن من إفادتك بدقة."
+
+                if session_id:
+                    await memory_service.add_interaction(session_id, query, direct_msg)
+
+                return {
+                    "answer": direct_msg,
+                    "citations": {},
+                    "domain": classification.domain or domain,
+                    "response_mode": response_mode,
+                    "intent": classification.intent,
+                }
+
+            # If Islamic science, update domain
+            if classification.domain:
+                domain = classification.domain
+                logger.info(f"      {PREP_TAG} Proceeding with Scientific Domain: {domain}")
+            elif domain == "auto":
+                domain = "الحديث"
+                logger.info(f"      {PREP_TAG} Auto-domain defaulted to: {domain}")
+
+            logger.info("-" * 70)
+
+            # Step 2: Query Preprocessing (Extraction & Classical MSA Rewriting via Mistral)
+            logger.info(f"{ORCH_TAG} [STEP 2] QUERY REWRITING & METADATA EXTRACTION (Mistral)")
             prep_start_time = time.time()
             logger.info(f"      {PREP_TAG} Analyzing user query: '{query}'")
             
@@ -323,10 +350,32 @@ class PipelineOrchestrator:
         global_start = time.time()
         try:
             logger.info("-" * 50)
-            # ── Step 1: Memory + Preprocessing ─────────────────────────────
-            logger.info("[Voice-Orchestrator] Step 1: Fetching memory and preprocessing")
-            prep_start = time.time()
+            # ── Step 0: Memory + Rapid Classification ─────────────────────
+            logger.info("[Voice-Orchestrator] Step 0: Fetching memory and classifying intent")
             chat_history = await memory_service.get_history(session_id)
+            
+            classifier = ZadClassifier()
+            classification = await classifier.classify_query(query=query, chat_history=chat_history)
+            
+            if classification.intent in ["GREETING", "APP_CAPABILITIES", "CATALOG_INQUIRY", "OUT_OF_SCOPE", "AMBIGUOUS"]:
+                logger.info(f"[Voice-Orchestrator] Fast path triggered for intent: '{classification.intent}'")
+                if classification.intent == "CATALOG_INQUIRY":
+                    from services.ai_rag_engine.app.pipeline.preprocessing.catalog_manager import catalog_manager
+                    direct_msg = await catalog_manager.answer_inquiry(query=query, chat_history=chat_history)
+                else:
+                    direct_msg = classification.direct_response or "أهلاً بك في تطبيق زاد للعلوم الشرعية."
+                return {
+                    "guardrail": classification.intent.lower(),
+                    "message": direct_msg,
+                    "chunks": [],
+                }
+
+            if classification.domain:
+                domain = classification.domain
+
+            # ── Step 1: Preprocessing ─────────────────────────────────────
+            logger.info("[Voice-Orchestrator] Step 1: Query Preprocessing (Mistral)")
+            prep_start = time.time()
             preprocessing_result = await self.preprocessor.process_query(
                 user_input=query, chat_history=chat_history, domain=domain
             )

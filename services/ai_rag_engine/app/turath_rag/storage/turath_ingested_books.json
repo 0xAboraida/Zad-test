@@ -1,0 +1,12 @@
+{
+  "cluster_1:c1_zad_fiqh_hanbali_1": [
+    {
+      "book_id": 8463,
+      "title": "المغني لابن قدامة - ط مكتبة القاهرة",
+      "author": "موفق الدين ابن قدامة المقدسي",
+      "chunks_count": 8844,
+      "pages_count": 5018,
+      "ingested_at": "مكتمل في Qdrant Cloud"
+    }
+  ]
+}

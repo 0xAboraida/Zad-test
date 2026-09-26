@@ -138,8 +138,8 @@ class LLMService:
         )
 
         # 3. Generate the response with dynamic primary and fallback providers
-        primary_provider = getattr(settings, "PRIMARY_PROVIDER", "mistral").lower()
-        fallback_provider = getattr(settings, "FALLBACK_PROVIDER", "gemini").lower()
+        primary_provider = getattr(settings, "PRIMARY_PROVIDER", "gemini").lower()
+        fallback_provider = getattr(settings, "FALLBACK_PROVIDER", "groq").lower()
 
         logger.info(
             f"[LLMService] Attempting generation with Primary Provider: '{primary_provider}'"

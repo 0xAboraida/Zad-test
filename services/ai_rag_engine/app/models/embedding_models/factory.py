@@ -23,12 +23,17 @@ class ModelType(Enum):
     E5_MULTILINGUAL = "e5"
     BGE_M3 = "bge_m3"
 
+_cached_models: dict = {}
+
 def get_embedding_model(
     model_type: ModelType = ModelType.BGE_M3
 ) -> EmbeddingModel:
-    if model_type == ModelType.E5_MULTILINGUAL:
-        return E5EmbeddingModel()
-    elif model_type == ModelType.BGE_M3:
-        return BGEM3EmbeddingModel()
-    else:
-        raise ValueError(f"Unknown model type: {model_type}")
+    if model_type not in _cached_models:
+        if model_type == ModelType.E5_MULTILINGUAL:
+            _cached_models[model_type] = E5EmbeddingModel()
+        elif model_type == ModelType.BGE_M3:
+            _cached_models[model_type] = BGEM3EmbeddingModel()
+        else:
+            raise ValueError(f"Unknown model type: {model_type}")
+    return _cached_models[model_type]
+

@@ -142,6 +142,13 @@ _ROUTES: dict[tuple, List[MongoRouteConfig]] = {
         MongoRouteConfig("MONGO_URI_FIQH_SHAFII_MALIKI_CLUSTER2", "zad_rag_db_shafii_maliki", "parents_shafii"),
     ],
 
+    ("fiqh", None): [
+        MongoRouteConfig("MONGO_URI_FIQH_HANBALI_HANAFI_CLUSTER1", "zad_rag_db", "parents_hanafi"),
+        MongoRouteConfig("MONGO_URI_FIQH_HANBALI_HANAFI_CLUSTER1", "zad_rag_db", "parents_hanbali"),
+        MongoRouteConfig("MONGO_URI_FIQH_SHAFII_MALIKI_CLUSTER2", "zad_rag_db_shafii_maliki", "parents_maliki"),
+        MongoRouteConfig("MONGO_URI_FIQH_SHAFII_MALIKI_CLUSTER2", "zad_rag_db_shafii_maliki", "parents_shafii"),
+    ],
+
     # ── Aqeedah ────────────────────────────────────────────────────────────
     ("aqeedah", None): [
         MongoRouteConfig("MONGO_URI_AQEEDAH_CLUSTER3", "zad_rag_db_aqeedah", "parents_aqeedah"),
@@ -202,9 +209,6 @@ def get_routes(domain: Optional[str], madhhab: Optional[str]) -> List[MongoRoute
     Returns:
         List of MongoRouteConfig. Multiple configs mean the data is split
         across clusters (e.g. tarikh, tafseer).
-
-    Raises:
-        KeyError: If no route is found for the given combination.
     """
     norm_domain  = _normalize_domain(domain)
     norm_madhhab = _normalize_madhhab(madhhab)
@@ -214,13 +218,18 @@ def get_routes(domain: Optional[str], madhhab: Optional[str]) -> List[MongoRoute
     if key in _ROUTES:
         return _ROUTES[key]
 
-    # Fallback: try (domain, None) — for non-fiqh domains with no madhhab
+    # Fallback: try (domain, None)
     fallback_key = (norm_domain, None)
     if fallback_key in _ROUTES:
         return _ROUTES[fallback_key]
 
-    raise KeyError(
-        f"No MongoDB route found for domain='{domain}' (normalized: '{norm_domain}'), "
-        f"madhhab='{madhhab}' (normalized: '{norm_madhhab}'). "
-        f"Please add this combination to mongo_router.py."
+    # Default fiqh fallback if madhhab is provided but domain is missing
+    if norm_madhhab and ("fiqh", norm_madhhab) in _ROUTES:
+        return _ROUTES[("fiqh", norm_madhhab)]
+
+    logger.warning(
+        f"No direct MongoDB route found for domain='{domain}' (normalized: '{norm_domain}'), "
+        f"madhhab='{madhhab}' (normalized: '{norm_madhhab}'). Returning general fiqh routes as fallback."
     )
+    return _ROUTES.get(("fiqh", None), [])
+

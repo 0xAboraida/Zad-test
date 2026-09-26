@@ -1,0 +1,16 @@
+{
+  "cluster_1": {
+    "id": "cluster_1",
+    "name": "Cluster 1 (US East)",
+    "url": "https://691340f7-8013-43f3-86ba-f6c0029d2026.us-east-1-1.aws.cloud.qdrant.io:6333",
+    "api_key": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJhY2Nlc3MiOiJtIiwic3ViamVjdCI6ImFwaS1rZXk6YTlkNTA4NzAtMTk3NC00MTRjLTk0OTAtNzE4YTg5N2M0ZWM3In0.OLCoaOp1wud38GZGdoNt335a_pmWhMtYtcEMQCTidpI",
+    "created_at": "2026-09-25T20:04:43.774665"
+  },
+  "cluster_2": {
+    "id": "cluster_2",
+    "name": "Cluster 2 (EU West)",
+    "url": "https://58afa2ae-64ab-4539-bf53-f656ce5cced6.eu-west-2-0.aws.cloud.qdrant.io:6333",
+    "api_key": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJhY2Nlc3MiOiJtIiwic3ViamVjdCI6ImFwaS1rZXk6NzRhNWM5MGEtNDUxNC00ZTBiLTgwODAtYjU5YjIwNjljYzY2In0.T8wFQkyfZrE85zwNd3Z5UfZuEAZ-AVQY1pU5x95nA7E",
+    "created_at": "2026-09-25T20:04:43.774665"
+  }
+}

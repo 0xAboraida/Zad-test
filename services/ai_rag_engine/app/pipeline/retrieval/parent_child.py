@@ -219,6 +219,21 @@ class ParentChildRetriever:
             filters=filters,
         )
 
+        # ── Filter Fallback Safety Net ──────────────────────────────────────
+        # If strict filtering (e.g. specific book/author) returned 0 chunks,
+        # fallback immediately to broad semantic search so the user still gets answers.
+        if not child_chunks and filters:
+            logger.warning(
+                f"[ParentChild] Strict filters {filters} returned 0 results. "
+                f"Triggering Filter Fallback to broad semantic search (filters=None)."
+            )
+            child_chunks = self.hybrid_retriever.retrieve(
+                query=query,
+                collection_name=collection_name,
+                top_k=child_top_k,
+                filters=None,
+            )
+
         if not child_chunks:
             logger.warning("[ParentChild] No child chunks returned from Qdrant.")
             return []
@@ -382,6 +397,20 @@ class ParentChildRetriever:
             top_k=child_top_k,
             filters=filters,
         )
+
+        # ── Filter Fallback Safety Net ──────────────────────────────────────
+        # If strict filtering returned 0 chunks, fallback immediately to broad semantic search
+        if not child_chunks and filters:
+            logger.warning(
+                f"[ParentChild] Strict filters {filters} returned 0 results. "
+                f"Triggering Filter Fallback to broad semantic search (filters=None)."
+            )
+            child_chunks = await self.hybrid_retriever.aretrieve(
+                query=query,
+                collection_name=collection_name,
+                top_k=child_top_k,
+                filters=None,
+            )
 
         if not child_chunks:
             logger.warning("[ParentChild] No child chunks returned from Qdrant.")

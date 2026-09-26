@@ -2,21 +2,7 @@
 query_preprocessor.py
 ---------------------
 The Initial Filter and Analyzer of the Zad-AI Pipeline.
-
-Flow:
-    1. Input Reception: Takes the raw user query and the chat history.
-    2. LLM Analysis: Uses a fast LLM with Structured Output to analyze the query.
-    3. Output Generation: Returns a strictly typed Pydantic object containing:
-       - The extracted core question(s).
-       - Necessary search metadata (domain, madhhab).
-       - Safety and Ambiguity flags.
-
-Why a Preprocessor?
-    Users often ask complex, multi-part, or poorly worded questions.
-    By preprocessing, we separate the "understanding" phase from the "retrieval" phase.
-    This allows us to block unsafe questions early, handle ambiguous queries efficiently,
-    and extract exact keywords/metadata for accurate hybrid searching,
-    resulting in significantly better retrieval precision.
+Uses Gemini (with multi-key rotation) as Primary Model, falling back to Groq.
 """
 
 from typing import List, Dict, Any, Optional
@@ -29,7 +15,6 @@ from pathlib import Path
 current_path = Path(__file__).resolve()
 project_root = None
 
-# Look for the 'services' directory in the parent path
 for parent in [current_path] + list(current_path.parents):
     if (parent / "services").is_dir() and (
         parent / "services" / "ai_rag_engine"
@@ -43,38 +28,25 @@ if project_root is None:
 if project_root and str(project_root) not in sys.path:
     sys.path.append(str(project_root))
 
-# Load .env file automatically
-try:
-    from dotenv import load_dotenv
-
-    if project_root:
-        env_path = project_root / "services" / "ai_rag_engine" / ".env"
-        if env_path.exists():
-            load_dotenv(dotenv_path=env_path, override=True)
-        else:
-            load_dotenv()
+from dotenv import load_dotenv
+if project_root:
+    env_path = project_root / "services" / "ai_rag_engine" / ".env"
+    if env_path.exists():
+        load_dotenv(dotenv_path=env_path, override=True)
     else:
         load_dotenv()
-
-    # Map custom OPEN_AI_KEY to standard OPENAI_API_KEY
-    if os.getenv("OPEN_AI_KEY") and not os.getenv("OPENAI_API_KEY"):
-        os.environ["OPENAI_API_KEY"] = os.getenv("OPEN_AI_KEY")
-except ImportError:
-    print("Warning: python-dotenv not installed. Run: pip install python-dotenv")
-    pass
+else:
+    load_dotenv()
 
 from langchain_core.prompts import PromptTemplate
-from langchain_openai import ChatOpenAI
+from langchain_google_genai import ChatGoogleGenerativeAI, HarmCategory, HarmBlockThreshold
 from langchain_groq import ChatGroq
-from langchain_google_genai import HarmCategory, HarmBlockThreshold
 from services.ai_rag_engine.app.config.settings import settings
-
-# Import the precise Pydantic schemas we built using absolute path
 from services.ai_rag_engine.app.pipeline.preprocessing.question_preprocessing.models import (
     get_schema_for_domain,
+    match_canonical_book,
+    CATALOG_REGISTRY,
 )
-
-# Import the structured system prompt
 from services.ai_rag_engine.app.pipeline.preprocessing.question_preprocessing.prompt import (
     ENGLISH_SYSTEM_PROMPT,
 )
@@ -85,147 +57,118 @@ logger = logging.getLogger(__name__)
 class QueryPreprocessor:
     """
     Online Phase: Processes user queries in real-time.
-    Uses an LLM to extract metadata (domain, kitab, etc.),
-    evaluate safety, and rewrite the query for semantic search.
+    Uses Gemini Multi-Key Rotation as Primary LLM, with Groq as fallback.
     """
 
     def __init__(self, model_name: Optional[str] = None, temperature: float = 0.0):
         self.actual_model_name = model_name or settings.LLM_MODEL_NAME
         self.temperature = temperature
 
-        # Setup the prompt template
+        # Setup prompt template
         self.prompt_template = PromptTemplate(
             template=ENGLISH_SYSTEM_PROMPT,
-            input_variables=["chat_history", "user_input"],
+            input_variables=["chat_history", "user_input", "domain"],
         )
+
+    def _post_process_result(self, result: Any, domain: str) -> Any:
+        """
+        Post-processes extracted questions to ensure canonical book matching,
+        madhhab inference, and metadata normalization.
+        """
+        if not result or not hasattr(result, "questions"):
+            return result
+
+        for q in result.questions:
+            if not q.metadata:
+                continue
+
+            # 1. Canonical book normalization via aliases map
+            if q.metadata.source_book:
+                normalized_books = []
+                for b in q.metadata.source_book:
+                    canonical = match_canonical_book(b) or b
+                    normalized_books.append(canonical)
+                q.metadata.source_book = normalized_books
+
+            # 2. Madhhab inference from book if not set
+            if q.metadata.source_book and not q.metadata.madhhab:
+                first_book = q.metadata.source_book[0]
+                for item in CATALOG_REGISTRY.get("فقه", []):
+                    if item["title"] == first_book and item.get("madhhab"):
+                        q.metadata.madhhab = item["madhhab"]
+                        break
+
+        return result
 
     async def process_query(
         self, user_input: str, domain: str, chat_history: Optional[str] = None
     ):
         """
-        Takes the user's natural language input, runs it through the LLM asynchronously,
-        and returns a strongly-typed structured result containing the questions and metadata.
+        Processes natural language input and returns strongly-typed structured output.
         """
-        # Handle empty chat history
         history_str = chat_history if chat_history else "No previous conversation."
-
-        # Format the prompt
         formatted_prompt = self.prompt_template.format(
-            chat_history=history_str, user_input=user_input
+            chat_history=history_str, user_input=user_input, domain=domain
         )
         
+        DynamicSchema = get_schema_for_domain(domain)
+
+        # ── 1. Primary: Gemini Multi-Key Rotation Pool ───────────────────────
         from services.ai_rag_engine.app.config.key_manager import gemini_key_manager
 
-        all_keys = gemini_key_manager.get_all_keys()
+        all_keys = [k for k in gemini_key_manager.get_all_keys() if k and k.strip()]
         if not all_keys:
-            all_keys = [""]  # Fallback if empty
+            single_key = os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY")
+            if single_key:
+                all_keys = [single_key.strip()]
 
-        last_exception = None
+        valid_keys = [k for k in all_keys if k.startswith("AIzaSy")]
+        if not valid_keys and all_keys:
+            valid_keys = all_keys[:1]
 
-        for attempt, key in enumerate(all_keys):
+        for attempt, key in enumerate(valid_keys):
             try:
-                # Instantiate structured LLM dynamically with the rotated key
-                if "gemini" in self.actual_model_name.lower():
-                    from langchain_google_genai import ChatGoogleGenerativeAI
-
-                    llm = ChatGoogleGenerativeAI(
-                        model=self.actual_model_name,
-                        google_api_key=key,
-                        safety_settings={
-                            HarmCategory.HARM_CATEGORY_HARASSMENT: HarmBlockThreshold.BLOCK_NONE,
-                            HarmCategory.HARM_CATEGORY_HATE_SPEECH: HarmBlockThreshold.BLOCK_NONE,
-                            HarmCategory.HARM_CATEGORY_SEXUALLY_EXPLICIT: HarmBlockThreshold.BLOCK_NONE,
-                            HarmCategory.HARM_CATEGORY_DANGEROUS_CONTENT: HarmBlockThreshold.BLOCK_NONE,
-                        }
-                    )
-                else:
-                    api_key = os.getenv("OPENAI_API_KEY", "")
-                    base_url = (
-                        "https://models.inference.ai.azure.com"
-                        if api_key.startswith("github_pat")
-                        else None
-                    )
-                    llm = ChatOpenAI(
-                        model=self.actual_model_name,
-                        temperature=self.temperature,
-                        base_url=base_url,
-                    )
-
-                # Get dynamic schema based on domain
-                DynamicSchema = get_schema_for_domain(domain)
-                structured_llm = llm.with_structured_output(DynamicSchema)
-
-                logger.info(f"[Preprocessor] Calling LLM (Attempt {attempt+1}/{len(all_keys)})")
-                result = await structured_llm.ainvoke(
-                    formatted_prompt
+                logger.info(f"[Preprocessor] Extraction via Gemini (Attempt {attempt+1}/{len(valid_keys)})")
+                gemini_llm = ChatGoogleGenerativeAI(
+                    model=settings.LLM_MODEL_NAME,
+                    google_api_key=key,
+                    max_retries=1,
+                    request_timeout=15,
+                    safety_settings={
+                        HarmCategory.HARM_CATEGORY_HARASSMENT: HarmBlockThreshold.BLOCK_NONE,
+                        HarmCategory.HARM_CATEGORY_HATE_SPEECH: HarmBlockThreshold.BLOCK_NONE,
+                        HarmCategory.HARM_CATEGORY_SEXUALLY_EXPLICIT: HarmBlockThreshold.BLOCK_NONE,
+                        HarmCategory.HARM_CATEGORY_DANGEROUS_CONTENT: HarmBlockThreshold.BLOCK_NONE,
+                    },
+                    temperature=self.temperature,
                 )
 
-                try:
-                    exact_input = llm.get_num_tokens(formatted_prompt)
-                    exact_output = llm.get_num_tokens(result.model_dump_json())
-                    token_str = f"| actual_input_tokens={exact_input} actual_output_tokens={exact_output}"
-                except Exception:
-                    token_str = ""
-
-                logger.info(f"[Preprocessor] Successfully processed {result.total_questions} question(s) via Primary LLM {token_str}")
+                structured_gemini = gemini_llm.with_structured_output(DynamicSchema)
+                raw_result = await structured_gemini.ainvoke(formatted_prompt)
+                result = self._post_process_result(raw_result, domain)
+                logger.info(f"[Preprocessor] Successfully processed {result.total_questions} question(s) via Gemini.")
                 return result
 
             except Exception as e:
                 err_str = str(e)
-                if "RESOURCE_EXHAUSTED" in err_str or "429" in err_str:
-                    logger.warning(f"[Preprocessor] Primary LLM Attempt {attempt+1} Failed: Rate Limit 429 (Quota Exceeded). Retrying...")
-                else:
-                    logger.warning(f"[Preprocessor] Primary LLM failed on attempt {attempt+1}: {err_str[:150]}...")
-                
-                last_exception = e
-                # If it's not Gemini, no need to loop through Gemini keys
-                if "gemini" not in self.actual_model_name.lower():
-                    break
+                logger.warning(f"[Preprocessor] Gemini attempt {attempt+1} failed: {err_str[:120]}...")
+                continue
 
-        # If we exhausted all keys or non-Gemini failed
-        logger.warning("[Preprocessor] All Primary LLM attempts failed. Switching to Fallback LLM")
-        try:
-            # Initialize Fallback Model based on Settings
-            provider_str = settings.FALLBACK_PROVIDER.lower()
-            fallback_model_name = settings.FALLBACK_MODEL_NAME
-
-            if provider_str == "openai":
-                api_key = settings.OPENAI_API_KEY
-                base_url = (
-                    "https://models.inference.ai.azure.com"
-                    if api_key.startswith("github_pat")
-                    else None
-                )
-                fallback_llm = ChatOpenAI(
-                    api_key=api_key,
-                    model=fallback_model_name,
-                    temperature=0.0,
-                    base_url=base_url,
-                )
-            else:
-                api_key = settings.GROQ_API_KEY
-                fallback_llm = ChatGroq(
-                    api_key=api_key, model_name=fallback_model_name, temperature=0.0
-                )
-
-            DynamicSchema = get_schema_for_domain(domain)
-            fallback_structured_llm = fallback_llm.with_structured_output(
-                DynamicSchema
-            )
-
-            result = await fallback_structured_llm.ainvoke(
-                formatted_prompt
-            )
-            
+        # ── 2. Fallback: Groq ────────────────────────────────────────────────
+        if settings.GROQ_API_KEY:
             try:
-                exact_input = fallback_llm.get_num_tokens(formatted_prompt)
-                exact_output = fallback_llm.get_num_tokens(result.model_dump_json())
-                token_str = f"| actual_input_tokens={exact_input} actual_output_tokens={exact_output}"
-            except Exception:
-                token_str = ""
-                
-            logger.info(f"[Preprocessor] Successfully processed {result.total_questions} question(s) via Fallback LLM {token_str}")
-            return result
-        except Exception as fallback_e:
-            logger.error(f"[Preprocessor] Both Primary and Fallback LLMs failed! Error: {fallback_e}")
-            raise
+                logger.info(f"[Preprocessor] Fallback to Groq ({settings.GROQ_MODEL_NAME})...")
+                groq_llm = ChatGroq(
+                    api_key=settings.GROQ_API_KEY,
+                    model_name=settings.GROQ_MODEL_NAME,
+                    temperature=self.temperature,
+                )
+                structured_groq = groq_llm.with_structured_output(DynamicSchema)
+                raw_result = await structured_groq.ainvoke(formatted_prompt)
+                result = self._post_process_result(raw_result, domain)
+                logger.info(f"[Preprocessor] Successfully processed {result.total_questions} question(s) via Groq.")
+                return result
+            except Exception as groq_e:
+                logger.error(f"[Preprocessor] Groq fallback failed: {groq_e}")
+
+        raise RuntimeError("[Preprocessor] All LLM providers (Gemini & Groq) failed to process the query.")

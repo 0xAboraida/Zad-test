@@ -116,6 +116,21 @@ class QdrantManager:
                 )
         return models.Filter(must=must_conditions)
 
+    def _execute_query_with_retry(self, **kwargs) -> Any:
+        """Executes query_points with automatic retry on transient HTTP connection drops."""
+        max_retries = 3
+        last_exception = None
+        for attempt in range(1, max_retries + 1):
+            try:
+                return self.client.query_points(**kwargs)
+            except Exception as e:
+                last_exception = e
+                logger.warning(f"[QdrantManager] query_points attempt {attempt} failed ({type(e).__name__}: {e}). Retrying...")
+                import time
+                time.sleep(0.5 * attempt)
+        logger.error(f"[QdrantManager] All {max_retries} attempts failed for query_points.")
+        raise last_exception
+
     def search_dense(
         self,
         collection_name: str,
@@ -124,29 +139,23 @@ class QdrantManager:
         filters: Optional[Dict[str, Any]] = None,
     ) -> List[Any]:
         """
-        Perform a dense (semantic) vector search using cosine similarity.
-
-        Args:
-            collection_name: Target Qdrant collection.
-            query_vector:    The dense embedding of the query.
-            limit:           Number of results to return.
-            filters:         Optional metadata filters dict.
-
-        Returns:
-            List of Qdrant ScoredPoint objects.
+        Perform a dense (semantic) vector search using cosine similarity with automatic retry.
         """
-
         qdrant_filter = self.build_filter(filters)
-        results = self.client.query_points(
-            collection_name=collection_name,
-            query=query_vector,
-            using="dense",
-            query_filter=qdrant_filter,
-            limit=limit,
-            with_payload=True,
-        ).points
-        logger.info(f"[QdrantManager] Dense search returned {len(results)} results")
-        return results
+        try:
+            results = self._execute_query_with_retry(
+                collection_name=collection_name,
+                query=query_vector,
+                using="dense",
+                query_filter=qdrant_filter,
+                limit=limit,
+                with_payload=True,
+            ).points
+            logger.info(f"[QdrantManager] Dense search returned {len(results)} results")
+            return results
+        except Exception as e:
+            logger.error(f"[QdrantManager] search_dense failed after retries: {e}")
+            return []
 
     def search_sparse(
         self,
@@ -156,34 +165,28 @@ class QdrantManager:
         filters: Optional[Dict[str, Any]] = None,
     ) -> List[Any]:
         """
-        Perform a sparse (lexical/BM42) vector search.
-
-        Args:
-            collection_name:      Target Qdrant collection.
-            query_sparse_vector:  Dict mapping token indices (as str) to weights.
-            limit:                Number of results to return.
-            filters:              Optional metadata filters dict.
-
-        Returns:
-            List of Qdrant ScoredPoint objects.
+        Perform a sparse (lexical/BM42) vector search with automatic retry.
         """
-
         qdrant_filter = self.build_filter(filters)
 
         # Convert {token: weight} dict → Qdrant SparseVector format
         indices = [int(k) for k in query_sparse_vector.keys()]
         values  = list(query_sparse_vector.values())
 
-        results = self.client.query_points(
-            collection_name=collection_name,
-            query=models.SparseVector(
-                indices=indices,
-                values=values,
-            ),
-            using="sparse",
-            query_filter=qdrant_filter,
-            limit=limit,
-            with_payload=True,
-        ).points
-        logger.info(f"[QdrantManager] Sparse search returned {len(results)} results")
-        return results
+        try:
+            results = self._execute_query_with_retry(
+                collection_name=collection_name,
+                query=models.SparseVector(
+                    indices=indices,
+                    values=values,
+                ),
+                using="sparse",
+                query_filter=qdrant_filter,
+                limit=limit,
+                with_payload=True,
+            ).points
+            logger.info(f"[QdrantManager] Sparse search returned {len(results)} results")
+            return results
+        except Exception as e:
+            logger.error(f"[QdrantManager] search_sparse failed after retries: {e}")
+            return []
