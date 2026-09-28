@@ -32,9 +32,27 @@ class TurathBookInspector:
         """
         Inspects the book's metadata and table of contents tree.
         Generates direct canonical links to each chapter on app.turath.io reader.
+        Equipped with graceful fallback so transient network DNS errors don't crash.
         """
-        book_meta, titletree = await self.fetcher.fetch_book_meta_and_toc(book_id)
-        boundaries = TurathTOCParser.parse_boundaries(titletree)
+        try:
+            book_meta, titletree = await self.fetcher.fetch_book_meta_and_toc(book_id)
+            boundaries = TurathTOCParser.parse_boundaries(titletree)
+        except Exception as net_err:
+            logger.warning(f"Could not fetch live TOC for book {book_id}: {net_err}. Providing fallback.")
+            return {
+                "book_id": book_id,
+                "title": f"كتاب #{book_id}",
+                "author": "غير متوفر حالياً",
+                "author_death": None,
+                "category": "عام",
+                "madhhab": None,
+                "domain": "general",
+                "total_pages": 1,
+                "headings_count": 0,
+                "turath_book_url": f"https://app.turath.io/book/{book_id}",
+                "headings": [],
+                "network_warning": f"تعذر الاتصال بـ CDN تراث لجلب الفهرس التفصيلي، ولكن يمكنك المتابعة مباشرة وتوليد كود كاجل السحابي حيث ستتولى سحابة كاجل تنزيل الكتاب ومعالجته بالكامل دون استهلاك شبكتك."
+            }
 
         total_pages = book_meta.total_pages or (boundaries[-1].end_page if boundaries else 1)
 

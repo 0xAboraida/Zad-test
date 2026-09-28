@@ -12,14 +12,26 @@ Usage on Kaggle / Colab with GPU (T4):
 
 import os
 import sys
+import logging
 import uuid
 import asyncio
-import logging
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Any, Optional, Tuple, Set
 
-# Setup logging
-logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(message)s")
+# Force unbuffered real-time stdout flushing for Kaggle terminal logs
+if hasattr(sys.stdout, "reconfigure"):
+    try:
+        sys.stdout.reconfigure(line_buffering=True)
+        sys.stderr.reconfigure(line_buffering=True)
+    except Exception:
+        pass
+
+# Setup logging with explicit stdout stream handler
+handler = logging.StreamHandler(sys.stdout)
+handler.setFormatter(logging.Formatter("%(asctime)s | %(levelname)s | %(message)s"))
 logger = logging.getLogger("TurathIngest")
+logger.setLevel(logging.INFO)
+logger.addHandler(handler)
+logger.propagate = False
 
 # ==============================================================================
 # 1. CONFIGURATION: Qdrant Cloud Cluster Details & Target Books
@@ -32,6 +44,7 @@ BOOKS_TO_INGEST = [
     11315,  # مثال: الروض المربع بشرح زاد المستقنع
 ]
 TARGET_COLLECTION = None  # None for auto-routing, or explicit collection name
+CUSTOM_BOOK_METADATA = {}  # Injected metadata map: {book_id: {"category": "...", "title": "..."}}
 
 # ==============================================================================
 # 2. AUTO-INSTALL MISSING DEPENDENCIES (Runs automatically in Kaggle/Colab)
@@ -341,6 +354,15 @@ async def process_book(book_id: int, qdrant: StandaloneQdrantIngestor, model: BG
         meta = meta_json.get("meta", {})
         title = meta.get("name", f"Book_{book_id}")
         category = meta.get("cat_name", "")
+
+        # Check for user-customized category override
+        custom_info = CUSTOM_BOOK_METADATA.get(book_id) or CUSTOM_BOOK_METADATA.get(str(book_id)) or {}
+        custom_cat = custom_info.get("category")
+        if custom_cat and str(custom_cat).strip():
+            category = str(custom_cat).strip()
+            logger.info(f"🏷️ Applied verified category for book #{book_id}: '{category}' (API: '{meta.get('cat_name', '')}')")
+        elif not category:
+            category = custom_info.get("shamela_category") or meta.get("cat_name") or ""
         headings = meta_json.get("indexes", {}).get("headings", [])
 
         if not headings:
@@ -423,7 +445,6 @@ async def process_book(book_id: int, qdrant: StandaloneQdrantIngestor, model: BG
                     "chapter_title": h_title,
                     "hierarchy": [x for x in current_hierarchy if x],
                     "content": child_text,
-                    "clean_content": child_text,
                     "metadata": {
                         "book_title": title,
                         "category": category

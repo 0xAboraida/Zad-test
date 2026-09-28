@@ -38,6 +38,8 @@ venv.bak/
 .env
 .env.*
 !.env.example
+*turath_clusters_config.json
+turath_clusters_config.json
 
 # Temporary & scratch files
 scratch/

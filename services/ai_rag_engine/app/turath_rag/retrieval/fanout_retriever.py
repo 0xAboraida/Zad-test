@@ -89,7 +89,7 @@ class TurathFanoutRetriever:
                     "end_page": payload.get("end_page", 1),
                     "chapter_title": payload.get("chapter_title", ""),
                     "hierarchy": payload.get("hierarchy", []),
-                    "fallback_content": payload.get("clean_content", ""),
+                    "fallback_content": payload.get("content", "") or payload.get("clean_content", ""),
                     "metadata": payload.get("metadata", {}),
                     "collection": collection_name
                 })

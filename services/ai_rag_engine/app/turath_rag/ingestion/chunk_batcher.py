@@ -131,7 +131,6 @@ class TurathChunkBatcher:
                         "chapter_title": node.title,
                         "hierarchy": node.hierarchy,
                         "content": child_text,
-                        "clean_content": child_text,
                         "metadata": {
                             "book_title": book_meta.title,
                             "author": book_meta.author,

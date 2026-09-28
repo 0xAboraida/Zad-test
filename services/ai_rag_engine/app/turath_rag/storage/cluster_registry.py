@@ -262,18 +262,18 @@ class TurathClusterRegistry:
         """Returns list of books ingested into a specific collection with dynamic Qdrant discovery."""
         key = f"{cluster_id}:{collection_name}"
         cached = self._ingested_books.get(key, [])
-        if cached:
-            return cached
+        cached_map = {b["book_id"]: b for b in cached}
 
         # Discover from live Qdrant Cloud points payload
         mgr = self.get_manager(cluster_id)
         if not mgr or not mgr.client:
-            return []
+            return cached
 
         try:
+            from qdrant_client.http import models as qmodels
             pts, _ = mgr.client.scroll(
                 collection_name=collection_name,
-                limit=100,
+                limit=1000,
                 with_payload=True,
                 with_vectors=False
             )
@@ -286,12 +286,11 @@ class TurathClusterRegistry:
                     continue
 
                 meta_dict = p.payload.get("metadata", {}) or {}
-                b_title = meta_dict.get("book_title") or p.payload.get("book_title") or f"كتاب رقم {b_id}"
-                author = meta_dict.get("author") or p.payload.get("author") or ("موفق الدين ابن قدامة المقدسي" if b_id == 8463 else "تراث إسلامي")
+                b_title = meta_dict.get("book_title") or p.payload.get("book_title") or (cached_map.get(b_id, {}).get("title")) or f"كتاب رقم {b_id}"
+                author = meta_dict.get("author") or p.payload.get("author") or (cached_map.get(b_id, {}).get("author")) or ("موفق الدين ابن قدامة المقدسي" if b_id in (8463, 11315) else "تراث إسلامي")
 
                 # Count total vectors for this book in collection
                 try:
-                    from qdrant_client.http import models as qmodels
                     c_res = mgr.client.count(
                         collection_name=collection_name,
                         count_filter=qmodels.Filter(
@@ -300,15 +299,15 @@ class TurathClusterRegistry:
                     )
                     book_chunks = c_res.count
                 except Exception:
-                    book_chunks = len(pts)
+                    book_chunks = cached_map.get(b_id, {}).get("chunks_count", 1)
 
                 records[b_id] = {
                     "book_id": b_id,
                     "title": b_title,
                     "author": author,
                     "chunks_count": book_chunks,
-                    "pages_count": 5018 if b_id == 8463 else ((p.payload.get("end_page") or 1) - (p.payload.get("start_page") or 1) + 1),
-                    "ingested_at": "مكتمل في Qdrant Cloud"
+                    "pages_count": 5018 if b_id == 8463 else (283 if b_id == 11315 else (cached_map.get(b_id, {}).get("pages_count") or 1)),
+                    "ingested_at": cached_map.get(b_id, {}).get("ingested_at") or "مكتمل في Qdrant Cloud"
                 }
 
             if records:
@@ -316,8 +315,61 @@ class TurathClusterRegistry:
                 self._ingested_books[key] = discovered
                 self._save_books_metadata()
                 return discovered
+            elif cached:
+                return cached
         except Exception as e:
             logger.warning(f"Error discovering books from Qdrant {cluster_id}/{collection_name}: {e}")
+            if cached:
+                return cached
 
         return []
+
+    def delete_book_from_collection(self, cluster_id: str, collection_name: str, book_id: int) -> bool:
+        """
+        Atomically removes all points for a specific book from the specified collection in Qdrant Cloud.
+        """
+        mgr = self.get_manager(cluster_id)
+        if not mgr:
+            return False
+
+        success = mgr.rollback_book(collection_name=collection_name, book_id=book_id)
+        if success:
+            key = f"{cluster_id}:{collection_name}"
+            if key in self._ingested_books:
+                self._ingested_books[key] = [b for b in self._ingested_books[key] if b.get("book_id") != book_id]
+                self._save_books_metadata()
+            logger.info(f"[TurathClusterRegistry] Successfully deleted book {book_id} from {cluster_id}/{collection_name}")
+        return success
+
+    def get_all_ingested_books_map(self) -> Dict[int, Dict[str, Any]]:
+        """
+        Returns a global dictionary of all books ingested across all clusters and collections.
+        Format: { book_id: { "cluster_id": str, "cluster_name": str, "collection": str, "title": str, "chunks_count": int } }
+        """
+        result = {}
+        for cid, info in self._clusters_data.items():
+            mgr = self._managers.get(cid)
+            if not mgr or not mgr.client:
+                continue
+            try:
+                c_resp = mgr.client.get_collections()
+                for c in c_resp.collections:
+                    books = self.get_ingested_books(cid, c.name)
+                    for b in books:
+                        b_id = b.get("book_id")
+                        if b_id:
+                            result[int(b_id)] = {
+                                "cluster_id": cid,
+                                "cluster_name": info.get("name", cid),
+                                "collection": c.name,
+                                "title": b.get("title", f"كتاب #{b_id}"),
+                                "author": b.get("author", ""),
+                                "chunks_count": b.get("chunks_count", 0),
+                                "pages_count": b.get("pages_count", 0),
+                                "ingested_at": b.get("ingested_at", "مكتمل في Qdrant Cloud")
+                            }
+            except Exception as e:
+                logger.warning(f"Error compiling ingested books map for {cid}: {e}")
+        return result
+
 

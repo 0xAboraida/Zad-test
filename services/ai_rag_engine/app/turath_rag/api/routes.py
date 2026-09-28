@@ -89,9 +89,16 @@ class PreviewChunksRequest(BaseModel):
 
 
 class LaunchKaggleJobRequest(BaseModel):
-    book_id: int
+    book_id: Optional[int] = None
+    book_ids: Optional[List[int]] = None
     target_collection: Optional[str] = None
     target_cluster: Optional[str] = None
+    books_metadata: Optional[Dict[str, Any]] = None
+
+
+class UpdateKaggleCredentialsRequest(BaseModel):
+    username: str
+    key: str
 
 
 @router.get("/cluster-status")
@@ -176,12 +183,37 @@ async def delete_collection(cluster_id: str, collection_name: str):
 
 
 @router.get("/clusters/{cluster_id}/collections/{collection_name}/books")
-async def get_collection_books(cluster_id: str, collection_name: str):
+def get_collection_books(cluster_id: str, collection_name: str):
     """
     Returns list of books ingested into this collection with timestamps.
     """
     books = cluster_reg.get_ingested_books(cluster_id, collection_name)
     return {"cluster_id": cluster_id, "collection": collection_name, "books": books}
+
+
+@router.delete("/clusters/{cluster_id}/collections/{collection_name}/books/{book_id}")
+def delete_book_from_collection(cluster_id: str, collection_name: str, book_id: int):
+    """
+    Deletes all vector points belonging to a specific book from Qdrant Cloud collection.
+    """
+    success = cluster_reg.delete_book_from_collection(cluster_id, collection_name, book_id)
+    if not success:
+        raise HTTPException(status_code=500, detail="فشل مسح الكتاب من الكلاستر")
+    return {
+        "status": "success",
+        "deleted_book_id": book_id,
+        "cluster_id": cluster_id,
+        "collection": collection_name,
+        "message": f"تم حذف كتاب #{book_id} من مجموعة {collection_name} بنجاح"
+    }
+
+
+@router.get("/all-ingested-books")
+def get_all_ingested_books():
+    """
+    Returns global lookup map of all ingested books across all clusters and collections.
+    """
+    return cluster_reg.get_all_ingested_books_map()
 
 
 @router.get("/collections")
@@ -461,9 +493,10 @@ async def preview_chunks_with_originals(req: PreviewChunksRequest):
 
 
 @router.post("/kaggle/launch")
-async def launch_kaggle_gpu_job(req: LaunchKaggleJobRequest):
+def launch_kaggle_gpu_job(req: LaunchKaggleJobRequest):
     """
     Step 3: Dispatches headless automated ingestion job to Kaggle Cloud T4 GPU.
+    Supports single book or multiple books simultaneously.
     """
     target_cluster = req.target_cluster or "cluster_1"
     if req.target_collection and not req.target_cluster:
@@ -482,15 +515,34 @@ async def launch_kaggle_gpu_job(req: LaunchKaggleJobRequest):
 
     res = kaggle_runner.launch_job(
         book_id=req.book_id,
+        book_ids=req.book_ids,
         target_collection=target_coll,
         qdrant_url=qdrant_url,
-        qdrant_key=qdrant_key
+        qdrant_key=qdrant_key,
+        books_metadata=req.books_metadata
     )
     return res
 
 
+@router.get("/kaggle/credentials/status")
+def get_kaggle_credentials_status():
+    """Returns verification status of currently configured Kaggle credentials."""
+    return kaggle_runner.verify_credentials()
+
+
+@router.post("/kaggle/credentials/update")
+def update_kaggle_credentials(req: UpdateKaggleCredentialsRequest):
+    """Updates active Kaggle credentials and persists in runtime environment."""
+    kaggle_runner.username = req.username.strip()
+    kaggle_runner.token = req.key.strip()
+    os.environ["KAGGLE_USERNAME"] = req.username.strip()
+    os.environ["KAGGLE_KEY"] = req.key.strip()
+    os.environ["KAGGLE_API_TOKEN"] = req.key.strip()
+    return kaggle_runner.verify_credentials()
+
+
 @router.get("/kaggle/status/{kernel_slug:path}")
-async def get_kaggle_job_status(kernel_slug: str):
+def get_kaggle_job_status(kernel_slug: str):
     """
     Polls live kernel state ('queued', 'running', 'completed', 'failed') and terminal logs from Kaggle Cloud.
     """
@@ -498,9 +550,27 @@ async def get_kaggle_job_status(kernel_slug: str):
 
 
 @router.get("/kaggle/logs/{kernel_slug:path}")
-async def get_kaggle_job_logs(kernel_slug: str):
+def get_kaggle_job_logs(kernel_slug: str):
     """
     Retrieves latest terminal logs emitted by the Kaggle GPU kernel.
     """
     return kaggle_runner.get_job_logs(kernel_slug)
+
+
+@router.get("/active-jobs")
+@router.get("/kaggle/active-jobs")
+def get_active_ingestion_jobs():
+    """
+    Returns real-time list of all active Kaggle GPU ingestion jobs and book IDs currently being processed.
+    """
+    return kaggle_runner.get_active_jobs_summary()
+
+
+@router.delete("/active-jobs/{book_id}")
+def cancel_active_ingestion_job(book_id: int):
+    """
+    Cancels/resets an active job for a specific book.
+    """
+    return kaggle_runner.cancel_active_job(book_id=book_id)
+
 

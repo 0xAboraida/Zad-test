@@ -1960,10 +1960,11 @@ def start_dashboard():
     print("      🚀 جاري تشغيل لوحة التحكم ومراقبة المشرف لزاد 🚀", flush=True)
     print(f"      🔗 الرابط المباشر: {url}", flush=True)
     print("=" * 70 + "\n", flush=True)
-    try:
-        webbrowser.open(url)
-    except Exception:
-        pass
+    # Browser pop-up disabled; React web app consumes this as pure API backend
+    # try:
+    #     webbrowser.open(url)
+    # except Exception:
+    #     pass
     uvicorn.run(app, host="127.0.0.1", port=port, log_level="info")
 
 if __name__ == "__main__":
