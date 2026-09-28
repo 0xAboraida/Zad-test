@@ -114,7 +114,7 @@ class Settings(BaseSettings):
 
     # ── GOOGLE ──────────────────────────────────────────────────────────────────
     GOOGLE_API_KEYS: str = os.getenv("GOOGLE_API_KEYS", "")
-    LLM_MODEL_NAME: str = os.getenv("LLM_MODEL_NAME", "gemini-3.6-flash")
+    LLM_MODEL_NAME: str = os.getenv("LLM_MODEL_NAME", "gemini-3.5-flash")
     LLM_TEMPERATURE: float = float(os.getenv("LLM_TEMPERATURE", "0.2"))
 
     # ── Mistral Official API ──────────────────────────────────────────────────
