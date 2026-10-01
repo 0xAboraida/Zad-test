@@ -133,11 +133,16 @@ class ZadClassifier:
             single_key = os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY")
             if single_key and single_key.strip():
                 all_keys = [single_key.strip()]
-            
-        # Filter valid Google AI Studio keys (must start with AIzaSy)
-        valid_keys = [k for k in all_keys if k.startswith("AIzaSy")]
+
+        # Accept all valid Google AI Studio keys (starts with AIzaSy or AQ., or any standard key)
+        valid_keys = [k for k in all_keys if k.startswith("AIzaSy") or k.startswith("AQ.") or len(k) > 15]
         if not valid_keys and all_keys:
-            valid_keys = all_keys[:1]  # Try at most 1 if non-standard
+            valid_keys = all_keys
+
+        # Models with thinking/reasoning like Gemini 3.6/2.5 Flash need thinking_budget=0 to prevent 1000+ token internal reasoning delay
+        extra_kwargs = {}
+        if "lite" not in settings.LLM_MODEL_NAME.lower():
+            extra_kwargs["thinking_budget"] = 0
 
         for key in valid_keys:
             try:
@@ -152,6 +157,7 @@ class ZadClassifier:
                         HarmCategory.HARM_CATEGORY_SEXUALLY_EXPLICIT: HarmBlockThreshold.BLOCK_NONE,
                         HarmCategory.HARM_CATEGORY_DANGEROUS_CONTENT: HarmBlockThreshold.BLOCK_NONE,
                     },
+                    **extra_kwargs
                 )
                 # Initialize Structured Output ONCE per key!
                 self.models.append(llm.with_structured_output(ZadClassificationResult))

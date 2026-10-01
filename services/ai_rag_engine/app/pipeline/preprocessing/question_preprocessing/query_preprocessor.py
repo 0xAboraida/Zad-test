@@ -122,9 +122,13 @@ class QueryPreprocessor:
             if single_key:
                 all_keys = [single_key.strip()]
 
-        valid_keys = [k for k in all_keys if k.startswith("AIzaSy")]
+        valid_keys = [k for k in all_keys if k.startswith("AIzaSy") or k.startswith("AQ.") or len(k) > 15]
         if not valid_keys and all_keys:
-            valid_keys = all_keys[:1]
+            valid_keys = all_keys
+
+        extra_kwargs = {}
+        if "lite" not in settings.LLM_MODEL_NAME.lower():
+            extra_kwargs["thinking_budget"] = 0
 
         for attempt, key in enumerate(valid_keys):
             try:
@@ -141,6 +145,7 @@ class QueryPreprocessor:
                         HarmCategory.HARM_CATEGORY_DANGEROUS_CONTENT: HarmBlockThreshold.BLOCK_NONE,
                     },
                     temperature=self.temperature,
+                    **extra_kwargs
                 )
 
                 structured_gemini = gemini_llm.with_structured_output(DynamicSchema)

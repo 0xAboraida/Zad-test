@@ -113,9 +113,13 @@ class CatalogManager:
         from services.ai_rag_engine.app.config.key_manager import gemini_key_manager
 
         all_keys = [k for k in gemini_key_manager.get_all_keys() if k and k.strip()]
-        valid_keys = [k for k in all_keys if k.startswith("AIzaSy")]
+        valid_keys = [k for k in all_keys if k.startswith("AIzaSy") or k.startswith("AQ.") or len(k) > 15]
         if not valid_keys and all_keys:
-            valid_keys = all_keys[:1]
+            valid_keys = all_keys
+
+        extra_kwargs = {}
+        if "lite" not in settings.LLM_MODEL_NAME.lower():
+            extra_kwargs["thinking_budget"] = 0
 
         for attempt, key in enumerate(valid_keys):
             try:
@@ -132,6 +136,7 @@ class CatalogManager:
                         HarmCategory.HARM_CATEGORY_DANGEROUS_CONTENT: HarmBlockThreshold.BLOCK_NONE,
                     },
                     temperature=0.1,
+                    **extra_kwargs
                 )
                 response = await gemini_client.ainvoke(messages)
                 logger.info("[CatalogManager] Answer successfully generated via Gemini.")
