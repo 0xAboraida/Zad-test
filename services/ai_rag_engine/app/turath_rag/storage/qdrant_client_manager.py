@@ -135,6 +135,7 @@ class TurathQdrantManager:
             ("metadata.domain", models.PayloadSchemaType.KEYWORD),
             ("metadata.madhhab", models.PayloadSchemaType.KEYWORD),
             ("metadata.category", models.PayloadSchemaType.KEYWORD),
+            ("metadata.sub_category", models.PayloadSchemaType.KEYWORD),
             ("metadata.author", models.PayloadSchemaType.KEYWORD),
             ("metadata.book_title", models.PayloadSchemaType.KEYWORD)
         ]

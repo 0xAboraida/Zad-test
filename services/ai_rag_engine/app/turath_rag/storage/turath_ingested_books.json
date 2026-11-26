@@ -3,15 +3,23 @@
     {
       "book_id": 145206,
       "title": "وبل الغمامة في شرح عمدة الفقه لابن قدامة",
-      "author": "تراث إسلامي",
+      "author": "عبد الله بن عبد العزيز البسام",
       "chunks_count": 10466,
       "pages_count": 1,
       "ingested_at": "مكتمل في Qdrant Cloud"
     },
     {
+      "book_id": 1655,
+      "title": "الأم للشافعي - ط الفكر",
+      "author": "أبو عبد الله محمد بن إدريس الشافعي (١٥٠ - ٢٠٤ هـ)",
+      "chunks_count": 3959,
+      "pages_count": 1,
+      "ingested_at": "مكتمل في Qdrant Cloud"
+    },
+    {
       "book_id": 8463,
-      "title": "المغني لابن قدامة - ط مكتبة القاهرة",
-      "author": "موفق الدين ابن قدامة المقدسي",
+      "title": "المغني لابن قدامة",
+      "author": "ابن قدامة المقدسي",
       "chunks_count": 8844,
       "pages_count": 5018,
       "ingested_at": "مكتمل في Qdrant Cloud"
@@ -19,23 +27,23 @@
     {
       "book_id": 11315,
       "title": "عمدة الفقه",
-      "author": "موفق الدين ابن قدامة المقدسي",
+      "author": "ابن قدامة المقدسي",
       "chunks_count": 233,
       "pages_count": 283,
       "ingested_at": "مكتمل في Qdrant Cloud"
     },
     {
       "book_id": 581,
-      "title": "المقدمة الجزرية - ت القاسم",
-      "author": "تراث إسلامي",
+      "title": "المقدمة الجزرية",
+      "author": "ابن الجزري",
       "chunks_count": 74,
       "pages_count": 1,
       "ingested_at": "مكتمل في Qdrant Cloud"
     },
     {
       "book_id": 11251,
-      "title": "شرح عمدة الفقه - ابن تيمية - من كتاب الصلاة",
-      "author": "تراث إسلامي",
+      "title": "شرح عمدة الفقه - ابن تيمية",
+      "author": "ابن تيمية",
       "chunks_count": 278,
       "pages_count": 1,
       "ingested_at": "مكتمل في Qdrant Cloud"

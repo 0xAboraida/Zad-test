@@ -10,6 +10,11 @@ class BGEM3EmbeddingModel(EmbeddingModel):
 
     def __init__(self, model_name="BAAI/bge-m3"):
         try:
+            import torch
+            num_threads = int(os.getenv("TORCH_NUM_THREADS", "2"))
+            torch.set_num_threads(num_threads)
+            logger.info(f"Configured PyTorch CPU threads to {num_threads} for optimal throughput.")
+
             from FlagEmbedding import BGEM3FlagModel
             logger.info("Loading local BGE-M3 model...")
             self.model = BGEM3FlagModel(model_name, use_fp16=False)
@@ -22,13 +27,15 @@ class BGEM3EmbeddingModel(EmbeddingModel):
         self,
         texts: List[str]
     ) -> List[EmbeddingResult]:
-        output = self.model.encode(
-            texts,
-            return_dense=True,
-            return_sparse=True,
-            return_colbert_vecs=False,
-            batch_size=len(texts)
-        )
+        import torch
+        with torch.inference_mode():
+            output = self.model.encode(
+                texts,
+                return_dense=True,
+                return_sparse=True,
+                return_colbert_vecs=False,
+                batch_size=len(texts)
+            )
         results = []
         for dense, sparse in zip(
             output['dense_vecs'].tolist(),
@@ -43,12 +50,14 @@ class BGEM3EmbeddingModel(EmbeddingModel):
         return results
 
     def embed_query(self, query: str) -> EmbeddingResult:
-        output = self.model.encode(
-            [query],
-            return_dense=True,
-            return_sparse=True,
-            return_colbert_vecs=False
-        )
+        import torch
+        with torch.inference_mode():
+            output = self.model.encode(
+                [query],
+                return_dense=True,
+                return_sparse=True,
+                return_colbert_vecs=False
+            )
         return EmbeddingResult(
             dense=output['dense_vecs'][0].tolist(),
             sparse=output['lexical_weights'][0]

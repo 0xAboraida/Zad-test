@@ -32,6 +32,13 @@ class TurathStatelessParentFetcher:
         self.api_url = turath_config.api_base_url
         self.ver = turath_config.api_version
         self.slicer = TurathHeadingAnchorSlicer()
+        self._client: Optional[httpx.AsyncClient] = None
+
+    def _get_client(self) -> httpx.AsyncClient:
+        if self._client is None or self._client.is_closed:
+            limits = httpx.Limits(max_keepalive_connections=40, max_connections=60)
+            self._client = httpx.AsyncClient(timeout=8.0, limits=limits)
+        return self._client
 
     def _get_from_cache(self, book_id: int, page: int) -> Optional[str]:
         key = (book_id, page)
@@ -57,7 +64,7 @@ class TurathStatelessParentFetcher:
 
         url = f"{self.api_url}/page?book_id={book_id}&pg={page}&{self.ver}"
         try:
-            resp = await client.get(url, timeout=10.0)
+            resp = await client.get(url)
             if resp.status_code == 200:
                 data = resp.json()
                 text = data.get("text", "")
@@ -73,20 +80,34 @@ class TurathStatelessParentFetcher:
         book_id: int,
         start_page: int,
         end_page: int,
-        chapter_title: Optional[str] = None
+        chapter_title: Optional[str] = None,
+        next_chapter_title: Optional[str] = None,
+        target_page: Optional[int] = None
     ) -> str:
         """
-        Concurrently fetches all pages spanning the parent chapter, merges them,
+        Concurrently fetches pages spanning the parent chapter, merges them,
         and applies smart heading slicing if chapter_title is provided.
+        - Dynamically centers window around target_page for large multi-page chapters.
+        - Uses next_chapter_title to trim subsequent chapter leakage on the end page.
         """
-        # Safety bound: do not fetch more than 8 pages for a single parent chunk
-        actual_end = min(end_page, start_page + 7)
-        page_nums = list(range(start_page, actual_end + 1))
+        span_length = max(1, end_page - start_page + 1)
+        if span_length <= 8:
+            actual_start = start_page
+            actual_end = end_page
+        else:
+            # Large chapter spanning > 8 pages: center 8-page window around target child page
+            if target_page and target_page >= start_page:
+                actual_start = max(start_page, target_page - 2)
+                actual_end = min(end_page, actual_start + 7)
+            else:
+                actual_start = start_page
+                actual_end = min(end_page, start_page + 7)
 
-        limits = httpx.Limits(max_keepalive_connections=15, max_connections=25)
-        async with httpx.AsyncClient(timeout=12.0, limits=limits) as client:
-            tasks = [self.fetch_page(client, book_id, p) for p in page_nums]
-            pages_texts = await asyncio.gather(*tasks, return_exceptions=True)
+        page_nums = list(range(actual_start, actual_end + 1))
+
+        client = self._get_client()
+        tasks = [self.fetch_page(client, book_id, p) for p in page_nums]
+        pages_texts = await asyncio.gather(*tasks, return_exceptions=True)
 
         valid_texts = []
         for res in pages_texts:
@@ -97,11 +118,17 @@ class TurathStatelessParentFetcher:
             return ""
 
         if chapter_title:
+            # Only trim next title if fetched window reaches the chapter end
+            next_anchor = next_chapter_title if (actual_end >= end_page and next_chapter_title) else None
+            # Only trim start if our window begins at the chapter start
+            curr_anchor = chapter_title if actual_start == start_page else ""
+
             sliced = self.slicer.slice_section(
                 raw_pages=valid_texts,
                 start_page=1,
                 end_page=len(valid_texts),
-                current_title=chapter_title
+                current_title=curr_anchor or chapter_title,
+                next_title=next_anchor
             )
             if sliced and len(sliced) > 30:
                 return sliced
@@ -120,8 +147,17 @@ class TurathStatelessParentFetcher:
             start_p = p.get("start_page", 1)
             end_p = p.get("end_page", start_p)
             c_title = p.get("chapter_title", "")
+            next_c_title = p.get("next_chapter_title", "")
+            target_p = p.get("target_page")
 
-            live_text = await self.fetch_parent_content(book_id, start_p, end_p, chapter_title=c_title)
+            live_text = await self.fetch_parent_content(
+                book_id,
+                start_p,
+                end_p,
+                chapter_title=c_title,
+                next_chapter_title=next_c_title,
+                target_page=target_p
+            )
 
             # Fallback to child text if network request failed
             final_content = live_text if live_text.strip() else p.get("fallback_content", "")

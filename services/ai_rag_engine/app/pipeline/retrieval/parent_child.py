@@ -241,7 +241,8 @@ class ParentChildRetriever:
         _log_chunks_metadata("Stage 1 - Raw Child Chunks (Hybrid Search)", child_chunks)
 
         from services.ai_rag_engine.app.models.embedding_models.reranker import reranker_service
-        if reranker_service.enabled:
+        from services.ai_rag_engine.app.config.engine_runtime import engine_manager
+        if engine_manager.get_use_reranker():
             logger.info(f"[ParentChild] Reranking {len(child_chunks)} child chunks...")
             child_chunks = reranker_service.rerank(query, child_chunks, score_threshold=-1.5)
             _log_chunks_metadata("Stage 1.5 - Reranked Child Chunks", child_chunks)
@@ -419,7 +420,8 @@ class ParentChildRetriever:
         _log_chunks_metadata("Stage 1 - Raw Child Chunks (Hybrid Search)", child_chunks)
 
         from services.ai_rag_engine.app.models.embedding_models.reranker import reranker_service
-        if reranker_service.enabled:
+        from services.ai_rag_engine.app.config.engine_runtime import engine_manager
+        if engine_manager.get_use_reranker():
             logger.info(f"[ParentChild] Reranking {len(child_chunks)} child chunks...")
             child_chunks = await reranker_service.arerank(query, child_chunks, score_threshold=-1.5)
             _log_chunks_metadata("Stage 1.5 - Reranked Child Chunks", child_chunks)

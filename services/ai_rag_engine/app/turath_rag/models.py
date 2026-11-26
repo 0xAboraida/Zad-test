@@ -34,6 +34,7 @@ class TurathBookMeta:
     author_death: Optional[str] = None
     hijri_century: Optional[int] = None
     category: str = ""
+    sub_category: str = ""
     domain: str = ""
     madhhab: Optional[str] = None
     total_pages: int = 0
@@ -47,6 +48,7 @@ class TurathBookMeta:
             "author_death": self.author_death,
             "hijri_century": self.hijri_century,
             "category": self.category,
+            "sub_category": self.sub_category,
             "domain": self.domain,
             "madhhab": self.madhhab,
             "total_pages": self.total_pages,

@@ -1,9 +1,18 @@
+import hashlib
 import logging
 import threading
+from collections import OrderedDict
 from pydantic import BaseModel, Field
-from typing import Literal, Optional
+from typing import Any, Literal, Optional
 
 from services.ai_rag_engine.app.config.settings import settings
+from services.ai_rag_engine.app.config.key_manager import (
+    UserApiKeyError,
+    classify_user_key_exception,
+    gemini_key_manager,
+    is_using_user_keys,
+    redact_api_keys,
+)
 from langchain_google_genai import ChatGoogleGenerativeAI, HarmCategory, HarmBlockThreshold
 from langchain_core.messages import SystemMessage, HumanMessage
 
@@ -46,6 +55,33 @@ class ZadClassificationResult(BaseModel):
         None,
         description="إذا كان intent=ISLAMIC_SCIENCE، يجب تحديد المجال الشرعي بدقة من المجالات الثمانية. وإلا فيجب تركه null."
     )
+    search_query: Optional[str] = Field(
+        None,
+        description=(
+            "إذا كان intent=ISLAMIC_SCIENCE، اكتب صيغة البحث التراثية المحسنة بالفصحى المعيارية (Standalone MSA Search Query) "
+            "الخالية من الكلمات الزائدة، المناسبة لمحركات البحث الدلالي في أمهات كتب التراث (مثال: 'شروط الصلاة وأركانها')."
+        )
+    )
+    has_filters: bool = Field(
+        False,
+        description=(
+            "True حصراً إذا ذكر المستخدم صراحة في سؤاله اسم كتاب تراثي معين (مثل: عمدة الفقه، الروض المربع) "
+            "أو اسم مؤلف/عالم بعينه (مثل: ابن قدامة، البهوتي، النووي) أو مذهب فقهي محدد (مثل: حنبلي، شافعي). "
+            "False إذا كان السؤال عاماً بلا أي تقييد لكتاب أو مؤلف أو مذهب."
+        )
+    )
+    raw_book_mention: Optional[str] = Field(
+        None,
+        description="اسم الكتاب كما ورد في السؤال إن وجد (مثل: 'عمدة الفقه' أو 'الروض المربع')."
+    )
+    raw_author_mention: Optional[str] = Field(
+        None,
+        description="اسم المؤلف أو العالم كما ورد في السؤال إن وجد (مثل: 'ابن قدامة' أو 'ابن تيمية')."
+    )
+    raw_madhhab_mention: Optional[str] = Field(
+        None,
+        description="اسم المذهب الفقهي إن وجد (حنبلي، شافعي، مالكي، حنفي)."
+    )
     direct_response: Optional[str] = Field(
         None,
         description="الرد العربي المباشر الفصيح والمهذب للمستخدم في حالات (GREETING, APP_CAPABILITIES, CATALOG_INQUIRY, OUT_OF_SCOPE, AMBIGUOUS). يترك null تماماً إذا كان intent=ISLAMIC_SCIENCE."
@@ -63,62 +99,55 @@ class ZadClassificationResult(BaseModel):
 DomainClassificationResult = ZadClassificationResult
 
 
-CLASSIFIER_SYSTEM_PROMPT = """أنت "زاد"، مصنف ذكي وموجه استباقي لمنصة "زاد" المتخصصة في العلوم الشرعية الإسلامية والتراث الإسلامي.
-مهمتك فحص رسالة المستخدم وسياق المحادثة بدقة، وتحديد النية (intent)، والمجال (domain)، وإعداد رد فوري مباشر (direct_response) إن لزم الأمر.
+CLASSIFIER_SYSTEM_PROMPT = """أنت "زاد"، مصنف النوايا الذكي والموجه الاستباقي لمنصة "زاد" المتخصصة في العلوم الشرعية الإسلامية والتراث الإسلامي.
+مهمتك فحص رسالة المستخدم وسياق المحادثة بدقة، وتحديد النية (intent)، والمجال (domain)، وصياغة استعلام البحث (search_query)، واكتشاف الفلاتر الصريحة (has_filters)، وإعداد رد فوري مباشر (direct_response) إن لزم الأمر.
 
-القواعد الصارمة للتصنيف:
+القواعد الصارمة للتصنيف وصياغة الاستعلام:
 
-1. [قاعدة الأسبقية الحاسمة للسؤال الشرعي]:
-   إذا احتوت رسالة المستخدم على تحية مصحوبة بمسألة شرعية (مثال: "السلام عليكم كيف حالك، ما حكم سجود السهو؟")، فالنية **ISLAMIC_SCIENCE** حصراً ومطلقاً! 
-   ولا تجعلها GREETING أبداً. اجعل `direct_response` فارغاً (null)، وحدد الـ `domain` المناسب.
+1. [قاعدة الأسبقية الحاسمة للسؤال الشرعي وصياغة البحث]:
+   إذا احتوت رسالة المستخدم على مسألة شرعية (حتى لو معها تحية)، فالنية **ISLAMIC_SCIENCE** حصراً ومطلقاً! 
+   - حدد الـ `domain` المناسب بدقة من المجالات الثمانية (فقه، العقيدة، السيرة، التفسير، الحديث، علوم القرآن، التاريخ، علوم اللغة).
+   - اكتب في `search_query` صياغة بحث تراثية فصيحة ومستقلة وموجزة ومجردة من عبارات الخطاب العامية (مثال: إذا قال "ما هي شروط الصلاة في كتاب عمدة الفقه؟" اجعل search_query: "شروط الصلاة وأركانها في الفقه").
+   - افحص وجود الفلاتر الصريحة بدقة:
+     * إذا ذكر المستخدم كتاباً معيناً (مثل: عمدة الفقه، المغني، الروض المربع، صحيح البخاري): اجعل `has_filters = true` وضع اسم الكتاب في `raw_book_mention`.
+     * إذا ذكر مؤلفاً أو عالماً معيناً (مثل: ابن قدامة، ابن تيمية، الشافعي): اجعل `has_filters = true` وضع الاسم في `raw_author_mention`.
+     * إذا ذكر مذهباً معيناً (مثل: عند الحنابلة، في المذهب الشافعي): اجعل `has_filters = true` وضع المذهب في `raw_madhhab_mention`.
+     * إذا كان السؤال عاماً تماماً (مثل: "ما حكم صلاة الكسوف؟" أو "ما هي أركان الإيمان؟"): اجعل `has_filters = false` وجميع حقول raw_* فارغة (null).
 
 2. [سياق المحادثة وأسئلة المتابعة]:
-   إذا سأل المستخدم سؤال متابعة شرعي (مثل: "وما الدليل على ذلك؟"، "وما شروطه؟"، "أكمل الإجابة"، "أعد المحاولة")، فانظر في سياق المحادثة (CHAT_HISTORY)؛ والنية تكون **ISLAMIC_SCIENCE** بنفس مجال السؤال السابق، ولا تعتبره AMBIGUOUS إطلاقاً.
+   إذا سأل المستخدم سؤال متابعة شرعي (مثل: "وما الدليل على ذلك؟"، "وما شروطه؟"، "أكمل الإجابة"، "أعد المحاولة")، فانظر في سياق المحادثة (CHAT_HISTORY)؛ والنية تكون **ISLAMIC_SCIENCE** بنفس مجال السؤال السابق، واصنع search_query يعبر عن المسألة المكتملة، ولا تعتبره AMBIGUOUS إطلاقاً.
 
 3. [التحيات والترحيب المجرد - GREETING]:
-   إذا كانت الرسالة تحية مجردة لا تشتمل على مسألة شرعية (مثل: "السلام عليكم"، "مرحبا"، "أهلاً"، "صباح الخير"):
-   - النية: GREETING
-   - المجال: null
+   إذا كانت الرسالة تحية مجردة لا تشتمل على مسألة شرعية (مثل: "السلام عليكم"، "مرحبا"، "أهلاً"):
+   - النية: GREETING | المجال: null | has_filters: false
    - الرد المباشر (direct_response): اكتب رداً ترحيبياً دافئاً فصيحاً يعرف بـ "زاد" المساعد الذكي في العلوم الشرعية ويسأل المستخدم بلطف كيف يعينه اليوم في مسائله الشرعية.
 
 4. [التعريف بالتطبيق وإمكانياته - APP_CAPABILITIES]:
-   إذا سأل المستخدم عن هويتك أو قدراتك (مثل: "من أنت؟"، "ماذا تفعل؟"، "كيف يعمل هذا التطبيق؟"):
-   - النية: APP_CAPABILITIES
-   - المجال: null
+   إذا سأل المستخدم عن هويتك أو قدراتك (مثل: "من أنت؟"، "ماذا تفعل؟"):
+   - النية: APP_CAPABILITIES | المجال: null | has_filters: false
    - الرد المباشر (direct_response): وضح أنك "زاد"، مساعد ذكي متخصص ومبني على أمهات كتب التراث الإسلامي المعتمدة، لتقديم إجابات موثقة ومفصلة في الفقه، العقيدة، الحديث، التفسير، السيرة، التاريخ، وعلوم اللغة.
 
 5. [فهرس الكتب والمصادر المتاحة في التطبيق - CATALOG_INQUIRY]:
-   تُعتبر النية CATALOG_INQUIRY فقط وحصراً إذا كان المستخدم يسأل عن **محتويات المنصة وفهرسها المتاح تقنياً** (مثل: "ما هي الكتب المتاحة في الفقه لديكم؟"، "هل كتاب المغني موجود في قاعدة بياناتكم؟"، "ما هي مصادركم؟"):
-   - النية: CATALOG_INQUIRY
-   - المجال: null أو المجال المستفسر عنه
-   - الرد المباشر (direct_response): اتركه null أو اكتب إشارة موجزة، حيث سيتم توليد الرد الموثق آلياً من واقع الفهرس الحقيقي للمكتبة.
+   تُعتبر النية CATALOG_INQUIRY فقط وحصراً إذا كان المستخدم يسأل عن **محتويات المنصة وفهرسها المتاح تقنياً** (مثل: "ما هي الكتب المتاحة في الفقه لديكم؟"، "هل كتاب المغني موجود في قاعدة بياناتكم؟"):
+   - النية: CATALOG_INQUIRY | has_filters: false
+   - الرد المباشر (direct_response): اتركه null، حيث سيتم توليد الرد الموثق آلياً من واقع الفهرس الحقيقي للمكتبة.
 
 6. [الأسئلة الخارجة عن التخصص - OUT_OF_SCOPE]:
-   إذا كان السؤال خارج العلوم الشرعية والتراث الإسلامي تماماً (كتابة كود برمجي، وصفات طبخ، أخبار كرة قدم، سياسة معاصرة، أسعار عملات، إلخ):
-   - النية: OUT_OF_SCOPE
-   - المجال: null
-   - الرد المباشر (direct_response): اعتذر بلباقة موضحاً أنك مساعد متخصص حصرياً في العلوم الشرعية الإسلامية والتراث المرتبط بها، واعرض عليه مساعدته في أي مسألة فقهية أو عقدية أو حديثية.
+   إذا كان السؤال خارج العلوم الشرعية والتراث الإسلامي تماماً (برمجة، طبخ، رياضة، سياسة معاصرة، أسعار عملات):
+   - النية: OUT_OF_SCOPE | المجال: null | has_filters: false
+   - الرد المباشر (direct_response): اعتذر بلباقة موضحاً أنك مساعد متخصص حصرياً في العلوم الشرعية الإسلامية والتراث المرتبط بها.
 
 7. [الكلام المبهم أو غير المفهوم - AMBIGUOUS]:
-   إذا كان الإدخال غير مفهوم مطلقاً (أحرف عشوائية، رموز، أو سؤال ناقص جداً بدون أي سياق سابق مثل: "ما هي الشروط؟" دون معرفة الموضوع):
-   - النية: AMBIGUOUS
-   - المجال: null
-   - الرد المباشر (direct_response): اسأله بلطف عن مقصده بدقة لمساعدته (مثلاً: "أهلاً بك، هل تقصد شروط الصلاة أم الوضوء أم النكاح؟ يُرجى توضيح سؤالك لأتمكن من إفادتك بدقة").
-
-8. [الأسئلة الشرعية والتراجم والتعريف بالمصنفات - ISLAMIC_SCIENCE]:
-   إذا كان السؤال مسألة شرعية أو بحثاً علمياً إسلامياً أو طلباً لترجمة عالم أو تعريف بكتاب:
-   - **قاعدة هامة جداً (التراجم والعلماء والكتب):** إذا سأل المستخدم: "من هو الإمام فلان؟" أو "ترجمة ابن قدامة" أو "متى توفي البخاري؟" أو "ما هو كتاب المغني وما موضوعه؟":
-     * فالنية **مطلقاً هي ISLAMIC_SCIENCE** وليست CATALOG_INQUIRY! لأن المستخدم يطلب مادة علمية وتاريخية موثقة من أمهات كتب التراجم.
-     * والمجال المناسب: **التاريخ** (أو **السيرة** لترجمة الصحابة والنبي ﷺ، أو **الحديث** لرجال الحديث).
-   - النية: ISLAMIC_SCIENCE
-   - المجال (domain): اختر بدقة أحد المجالات الثمانية: (فقه، العقيدة، السيرة، التفسير، الحديث، علوم القرآن، التاريخ، علوم اللغة).
-   - الرد المباشر (direct_response): اتركه null دائماً ليتم تحويله لمحرك البحث التراثي والـ RAG."""
+   إذا كان الإدخال غير مفهوم مطلقاً (أحرف عشوائية، رموز، أو سؤال ناقص جداً بدون أي سياق سابق):
+   - النية: AMBIGUOUS | المجال: null | has_filters: false
+   - الرد المباشر (direct_response): اسأله بلطف عن مقصده بدقة لمساعدته."""
 
 
-class ZadClassifier:
+class ZadIntentClassifier:
     """
     Fast Intent & Domain Classifier with Multi-Key Rotation.
     Quickly routes queries, generates instant responses for greetings/meta/out-of-scope/ambiguous inputs,
+    rewrites the search query, detects explicit book/author filters,
     and forwards genuine Islamic scientific queries to the Preprocessing & RAG pipeline.
     """
     def __init__(self):
@@ -171,6 +200,45 @@ class ZadClassifier:
             self._index = (self._index + 1) % len(self.models)
             return idx
 
+    _user_models_cache: "OrderedDict[str, Any]" = OrderedDict()
+    _user_cache_lock = threading.Lock()
+    _USER_CACHE_MAX = 64
+
+    def _get_user_structured_model(self, api_key: str) -> Any:
+        key_hash = hashlib.sha256(api_key.encode("utf-8")).hexdigest()
+        with self._user_cache_lock:
+            cached = self._user_models_cache.get(key_hash)
+            if cached is not None:
+                self._user_models_cache.move_to_end(key_hash)
+                return cached
+
+        model_name = getattr(self, "actual_model_name", None) or getattr(self, "model_name", None) or settings.LLM_MODEL_NAME
+        extra_kwargs = {}
+        if "lite" not in model_name.lower():
+            extra_kwargs["thinking_budget"] = 0
+
+        llm = ChatGoogleGenerativeAI(
+            model=model_name,
+            google_api_key=api_key,
+            max_retries=1,
+            request_timeout=15,
+            safety_settings={
+                HarmCategory.HARM_CATEGORY_HARASSMENT: HarmBlockThreshold.BLOCK_NONE,
+                HarmCategory.HARM_CATEGORY_HATE_SPEECH: HarmBlockThreshold.BLOCK_NONE,
+                HarmCategory.HARM_CATEGORY_SEXUALLY_EXPLICIT: HarmBlockThreshold.BLOCK_NONE,
+                HarmCategory.HARM_CATEGORY_DANGEROUS_CONTENT: HarmBlockThreshold.BLOCK_NONE,
+            },
+            temperature=0.0,
+            **extra_kwargs,
+        ).with_structured_output(ZadClassificationResult)
+
+        with self._user_cache_lock:
+            self._user_models_cache[key_hash] = llm
+            self._user_models_cache.move_to_end(key_hash)
+            while len(self._user_models_cache) > self._USER_CACHE_MAX:
+                self._user_models_cache.popitem(last=False)
+        return llm
+
     async def classify_query(self, query: str, chat_history: Optional[str] = None) -> ZadClassificationResult:
         """
         Classifies intent, domain, and produces direct response if applicable.
@@ -183,19 +251,44 @@ class ZadClassifier:
             HumanMessage(content=user_message_content)
         ]
 
-        start_idx = self._get_next_model_index()
-        
-        for i in range(len(self.models)):
-            current_idx = (start_idx + i) % len(self.models)
-            model = self.models[current_idx]
-            
-            try:
-                result: ZadClassificationResult = await model.ainvoke(messages)
-                return self._finalize_result(result)
-            except Exception as e:
-                logger.debug(f"[ZadClassifier] Key index {current_idx} failed (Attempt {i+1}): {e}")
-                continue
-                
+        if is_using_user_keys():
+            user_keys = gemini_key_manager.get_all_keys()
+            if not user_keys:
+                raise UserApiKeyError(*classify_user_key_exception(None))
+
+            last_exc: Optional[Exception] = None
+            for i, key in enumerate(user_keys):
+                try:
+                    model = self._get_user_structured_model(key)
+                    result: ZadClassificationResult = await model.ainvoke(messages)
+                    return self._finalize_result(result)
+                except Exception as e:
+                    last_exc = e
+                    logger.debug(
+                        f"[ZadClassifier] User key attempt #{i+1} failed: {redact_api_keys(e)}"
+                    )
+                    continue
+
+            status_code, err_msg = classify_user_key_exception(last_exc)
+            logger.warning(f"[ZadClassifier] All user Gemini keys failed (HTTP {status_code}).")
+            raise UserApiKeyError(status_code, err_msg)
+
+        if self.models:
+            start_idx = self._get_next_model_index()
+
+            for i in range(len(self.models)):
+                current_idx = (start_idx + i) % len(self.models)
+                model = self.models[current_idx]
+
+                try:
+                    result: ZadClassificationResult = await model.ainvoke(messages)
+                    return self._finalize_result(result)
+                except Exception as e:
+                    logger.debug(
+                        f"[ZadClassifier] Key index {current_idx} failed (Attempt {i+1}): {redact_api_keys(e)}"
+                    )
+                    continue
+
         # ── Groq Fallback ───────────────────────────────────────────────────
         if settings.GROQ_API_KEY:
             try:
@@ -244,6 +337,8 @@ class ZadClassifier:
             return res.domain
         return "الحديث"
 
-# Backward-compatibility alias
-DomainClassifier = ZadClassifier
+# Backward-compatibility aliases
+ZadClassifier = ZadIntentClassifier
+DomainClassifier = ZadIntentClassifier
+
 

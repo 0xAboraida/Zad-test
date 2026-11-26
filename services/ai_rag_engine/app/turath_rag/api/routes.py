@@ -378,7 +378,10 @@ async def test_turath_query(req: QueryRequest):
     try:
         from ...models.embedding_models.factory import get_embedding_model
         embedder = get_embedding_model()
-        emb_res = embedder.embed_query(req.query)
+        if hasattr(embedder, "aembed_query"):
+            emb_res = await embedder.aembed_query(req.query)
+        else:
+            emb_res = await asyncio.to_thread(embedder.embed_query, req.query)
         dense_vec = emb_res.dense
     except Exception:
         pass
@@ -435,7 +438,10 @@ async def test_turath_query_stream(req: QueryRequest):
     try:
         from ...models.embedding_models.factory import get_embedding_model
         embedder = get_embedding_model()
-        emb_res = embedder.embed_query(req.query)
+        if hasattr(embedder, "aembed_query"):
+            emb_res = await embedder.aembed_query(req.query)
+        else:
+            emb_res = await asyncio.to_thread(embedder.embed_query, req.query)
         dense_vec = emb_res.dense
     except Exception:
         pass

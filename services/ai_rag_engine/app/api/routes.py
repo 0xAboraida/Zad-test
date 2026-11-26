@@ -15,7 +15,7 @@ Why this file?
 """
 
 from fastapi import APIRouter
-from services.ai_rag_engine.app.api.v1.endpoints import chat
+from services.ai_rag_engine.app.api.v1.endpoints import chat, admin_engine
 
 # Root API router — all versioned sub-routers are mounted here
 api_router = APIRouter()
@@ -24,4 +24,9 @@ api_router.include_router(
     chat.router,
     prefix="/v1/chat",
     tags=["chat"],
+)
+
+api_router.include_router(
+    admin_engine.router,
+    tags=["Admin Engine Control"],
 )

@@ -12,6 +12,7 @@ Usage on Kaggle / Colab with GPU (T4):
 
 import os
 import sys
+import html
 import logging
 import uuid
 import asyncio
@@ -108,6 +109,27 @@ def resolve_collection(category: str, title: str = "") -> str:
         return COLLECTIONS_MAP["lugha"]
     return COLLECTIONS_MAP["general"]
 
+def resolve_main_category(sub_category: str = "", title: str = "") -> str:
+    text = f"{sub_category} {title}".strip().lower()
+    if any(k in text for k in ["فقه", "حنبلي", "شافعي", "مالكي", "حنفي", "فرائض", "قضاء", "أصول الفقه", "قواعد فقهية", "فتاوى", "مسائل"]):
+        return "الفقه"
+    elif any(k in text for k in ["سنة", "حديث", "تخريج", "علل", "أطراف", "مصطلح الحديث"]):
+        return "الحديث وعلومه"
+    elif any(k in text for k in ["عقيدة", "توحيد", "فرق", "ردود", "ملل", "نحل", "أصول الدين"]):
+        return "العقيدة"
+    elif any(k in text for k in ["تفسير", "قرآن", "تجويد", "قراءات"]):
+        return "القرآن وعلومه"
+    elif any(k in text for k in ["سيرة", "شمائل", "مغازي"]):
+        return "السيرة والشمائل"
+    elif any(k in text for k in ["تاريخ", "تراجم", "طبقات", "أنساب", "بلدان", "رحلات"]):
+        return "التاريخ والتراجم"
+    elif any(k in text for k in ["نحو", "صرف", "معاجم", "لغة", "بلاغة", "أدب", "شعر", "عروض"]):
+        return "اللغة العربية"
+    elif any(k in text for k in ["رقائق", "زهد", "أذكار", "آداب", "أدعية"]):
+        return "الرقائق والآداب"
+    return "الفقه"
+
+
 # ==============================================================================
 # 3.5 SMART HEADING-ANCHOR SLICER (Trims previous/next chapter spillover)
 # ==============================================================================
@@ -123,7 +145,8 @@ class ArabicTextNormalizer:
     def clean(cls, text: str) -> str:
         if not text:
             return ""
-        t = cls.TASHKEEL_REGEX.sub("", text)
+        t = re.sub(r'<[^>]+>', ' ', text)
+        t = cls.TASHKEEL_REGEX.sub("", t)
         t = cls.TATWEEL_REGEX.sub("", t)
         t = re.sub(r"[إأآٱ]", "ا", t)
         t = re.sub(r"ة", "ه", t)
@@ -146,32 +169,64 @@ class TurathHeadingAnchorSlicer:
         clean_heading = ArabicTextNormalizer.clean(heading_title)
         if not clean_heading:
             return None
-        direct_idx = page_text.find(heading_title.strip())
-        if direct_idx != -1:
-            return direct_idx
 
         lines = page_text.split("\n")
-        curr_offset = 0
         heading_words = [w for w in clean_heading.split() if len(w) > 1]
         distinctive_words = [w for w in heading_words if w not in self.GENERIC_WORDS]
 
+        # PASS 1: Prioritize Standalone Heading Lines
+        best_exact_offset = None
+        c_off = 0
         for line in lines:
-            clean_line = ArabicTextNormalizer.clean(line)
-            if not clean_line:
-                curr_offset += len(line) + 1
+            clean_l = ArabicTextNormalizer.clean(line)
+            if clean_l == clean_heading or clean_l == clean_heading + ":":
+                return c_off
+            if clean_l.startswith(clean_heading) and len(clean_l.split()) <= len(heading_words) + 3:
+                if best_exact_offset is None:
+                    best_exact_offset = c_off
+            c_off += len(line) + 1
+
+        if best_exact_offset is not None:
+            return best_exact_offset
+
+        # PASS 2: Line containing full heading phrase
+        c_off = 0
+        for line in lines:
+            clean_l = ArabicTextNormalizer.clean(line)
+            if clean_heading in clean_l:
+                return c_off
+            c_off += len(line) + 1
+
+        # PASS 3: Distinctive words matching
+        c_off = 0
+        for line in lines:
+            clean_l = ArabicTextNormalizer.clean(line)
+            if not clean_l:
+                c_off += len(line) + 1
                 continue
-            if clean_heading in clean_line:
-                return curr_offset
             if distinctive_words:
-                match_distinctive = sum(1 for w in distinctive_words if w in clean_line)
+                match_distinctive = sum(1 for w in distinctive_words if w in clean_l)
                 if match_distinctive == len(distinctive_words):
-                    return curr_offset
+                    return c_off
             elif len(heading_words) >= self.min_match_words:
-                match_count = sum(1 for w in heading_words if w in clean_line)
+                match_count = sum(1 for w in heading_words if w in clean_l)
                 if match_count == len(heading_words):
-                    return curr_offset
-            curr_offset += len(line) + 1
+                    return c_off
+            c_off += len(line) + 1
+
         return None
+
+    @classmethod
+    def format_page_slice(cls, text: str, page_num: int) -> str:
+        if not text or not text.strip():
+            return ""
+        t = html.unescape(text)
+        t = re.sub(r'(?:<hr[^>]*>|\n\s*[_–—\-]{3,}\s*\n)', r'\n\n【الهامش / الحاشية】:\n', t)
+        t = re.sub(r'</?[a-zA-Z0-9]+[^>]*>', '', t)
+        t = re.sub(r'[ \t]+', ' ', t)
+        if not t:
+            return ""
+        return f"[ص: {page_num}]\n{t}"
 
     def slice_section(
         self,
@@ -192,89 +247,124 @@ class TurathHeadingAnchorSlicer:
         if start_page == end_page:
             page_text = raw_pages[start_idx]
             anchor_start = self.find_anchor_index(page_text, current_title)
-            anchor_end = self.find_anchor_index(page_text, next_title) if next_title else None
             s_pos = anchor_start if anchor_start is not None else 0
-            e_pos = anchor_end if (anchor_end is not None and anchor_end > s_pos) else len(page_text)
-            sliced = page_text[s_pos:e_pos].strip()
-            return sliced if sliced else page_text
+
+            if next_title:
+                anchor_end = self.find_anchor_index(page_text, next_title)
+                if anchor_end is not None:
+                    if anchor_end <= s_pos:
+                        # Co-located headings (e.g. مقدمة and مقدمة الطبعة الثانية at offset 0) -> Empty container node
+                        return ""
+                    else:
+                        sliced = page_text[s_pos:anchor_end].strip()
+                        return self.format_page_slice(sliced, start_page)
+
+            next_span_match = re.search(r'<span[^>]*data-type=["\']title["\'][^>]*>', page_text[s_pos + 15:])
+            if next_span_match:
+                e_pos = s_pos + 15 + next_span_match.start()
+                sliced = page_text[s_pos:e_pos].strip()
+                return self.format_page_slice(sliced, start_page)
+
+            sliced = page_text[s_pos:].strip()
+            return self.format_page_slice(sliced, start_page)
 
         collected_parts = []
         first_page_text = raw_pages[start_idx]
         anchor_start = self.find_anchor_index(first_page_text, current_title)
-        collected_parts.append(first_page_text[anchor_start:].strip() if anchor_start is not None else first_page_text.strip())
+        s_pos = anchor_start if anchor_start is not None else 0
+        p1_slice = self.format_page_slice(first_page_text[s_pos:].strip(), start_page)
+        if p1_slice:
+            collected_parts.append(p1_slice)
 
         for p_idx in range(start_idx + 1, end_idx - 1):
             if p_idx < num_pages:
-                collected_parts.append(raw_pages[p_idx].strip())
+                mid_slice = self.format_page_slice(raw_pages[p_idx].strip(), p_idx + 1)
+                if mid_slice:
+                    collected_parts.append(mid_slice)
 
         if end_idx - 1 > start_idx and end_idx - 1 < num_pages:
             last_page_text = raw_pages[end_idx - 1]
             anchor_end = self.find_anchor_index(last_page_text, next_title) if next_title else None
+            if anchor_end is None:
+                next_span_match = re.search(r'<span[^>]*data-type=["\']title["\'][^>]*>', last_page_text)
+                if next_span_match:
+                    anchor_end = next_span_match.start()
+
             if anchor_end is not None:
                 trimmed = last_page_text[:anchor_end].strip()
-                if trimmed:
-                    collected_parts.append(trimmed)
             else:
-                collected_parts.append(last_page_text.strip())
+                trimmed = last_page_text.strip()
 
-        final_text = "\n".join(p for p in collected_parts if p).strip()
-        return final_text if final_text else current_title
+            end_slice = self.format_page_slice(trimmed, end_page)
+            if end_slice:
+                collected_parts.append(end_slice)
+
+        final_text = "\n\n".join(collected_parts).strip()
+        return final_text
 
 # Global standalone slicer
 slicer = TurathHeadingAnchorSlicer()
 
 def clean_turath_text(text: str) -> str:
-    """Removes Turath HTML tags and normalizes spaces while preserving paragraphs."""
+    """Removes Turath HTML tags and normalizes spaces while preserving paragraphs and footnotes."""
     import re
     if not text:
         return ""
-    t = re.sub(r'</?(?:p|div|br|h[1-6])[^>]*>', '\n', text, flags=re.IGNORECASE)
+    t = html.unescape(text)
+    # Transform footnote separators (underscores, dashes, hr tags)
+    t = re.sub(r'(?:<hr[^>]*>|\n\s*[_–—\-]{3,}\s*\n)', r'\n\n【الهامش / الحاشية】:\n', t)
+    t = re.sub(r'</?(?:p|div|br|h[1-6])[^>]*>', '\n', t, flags=re.IGNORECASE)
     t = re.sub(r'<[^>]+>', '', t)
     t = re.sub(r'[ \t]+', ' ', t)
     t = re.sub(r'\n\s*\n+', '\n\n', t)
     return t.strip()
 
 def chunk_preserving_paragraphs(text: str, max_words: int = 400, overlap_words: int = 50, fallback_title: str = "") -> list:
-    """Chunks text while preserving line breaks and paragraph structure."""
-    if not text:
-        return [fallback_title] if fallback_title else []
-    words_count = len(text.split())
-    if words_count <= max_words + 50:
-        return [text]
+    """
+    Slices text into Child Chunks following the exact RAG ParentChildChunker methodology:
+    - Target: 400 words per chunk with exactly 50 words sliding overlap.
+    - Margin Exception: If total words <= 400 * 1.2 (480 words), keeps as 1 single chunk without fragmentation.
+    - Paragraph Preservation: Slices character spans directly from the original text,
+      preserving all newlines, indents, and paragraph structures.
+    """
+    if not text or not text.strip():
+        return []
 
-    lines = text.split("\n")
+    matches = list(re.finditer(r'\S+', text))
+    total_words = len(matches)
+    if total_words == 0:
+        return []
+
+    margin = int(max_words * 1.2)  # 480 words: generous margin for chapters close to 400 words
+
+    # If chapter is close to 400 words (up to 480 words), keep as a single chunk
+    if total_words <= margin:
+        return [text.strip()]
+
     chunks = []
-    curr_lines = []
-    curr_words = 0
+    start_w = 0
 
-    for line in lines:
-        line_w_count = len(line.split())
-        if curr_words + line_w_count > max_words and curr_lines:
-            chunk_str = "\n".join(curr_lines).strip()
-            if chunk_str:
-                chunks.append(chunk_str)
+    while start_w < total_words:
+        remaining_words = total_words - start_w
 
-            overlap_lines = []
-            overlap_cnt = 0
-            for prev_l in reversed(curr_lines):
-                w_c = len(prev_l.split())
-                if overlap_cnt + w_c <= overlap_words:
-                    overlap_lines.insert(0, prev_l)
-                    overlap_cnt += w_c
-                else:
-                    break
-            curr_lines = overlap_lines
-            curr_words = overlap_cnt
+        # If remaining tail is within the margin, absorb it into the final chunk
+        if remaining_words <= margin:
+            end_w = total_words
+        else:
+            end_w = start_w + max_words
 
-        curr_lines.append(line)
-        curr_words += line_w_count
-
-    if curr_lines:
-        chunk_str = "\n".join(curr_lines).strip()
+        char_start = matches[start_w].start()
+        char_end = matches[end_w - 1].end()
+        chunk_str = text[char_start:char_end].strip()
         if chunk_str:
             chunks.append(chunk_str)
 
-    return chunks if chunks else [text]
+        if end_w >= total_words:
+            break
+
+        start_w = end_w - overlap_words
+
+    return chunks if chunks else [text.strip()]
 
 # ==============================================================================
 # 4. QDRANT MANAGER: Ensures Scalar Quantization (4x Memory Saving) & Rollback
@@ -308,7 +398,7 @@ class StandaloneQdrantIngestor:
         )
 
         # Indexing for instant filtering
-        for field in ["book_id", "parent_id", "chunk_id", "metadata.domain", "metadata.madhhab", "metadata.author"]:
+        for field in ["book_id", "parent_id", "chunk_id", "metadata.category", "metadata.sub_category", "metadata.author", "metadata.book_title", "metadata.domain", "metadata.madhhab"]:
             try:
                 self.client.create_payload_index(
                     collection_name=collection_name,
@@ -353,16 +443,30 @@ async def process_book(book_id: int, qdrant: StandaloneQdrantIngestor, model: BG
         meta_json = resp.json()
         meta = meta_json.get("meta", {})
         title = meta.get("name", f"Book_{book_id}")
-        category = meta.get("cat_name", "")
+        raw_cat = meta.get("cat_name", "")
 
-        # Check for user-customized category override
+        # Check for user-customized category / sub_category overrides
         custom_info = CUSTOM_BOOK_METADATA.get(book_id) or CUSTOM_BOOK_METADATA.get(str(book_id)) or {}
-        custom_cat = custom_info.get("category")
-        if custom_cat and str(custom_cat).strip():
-            category = str(custom_cat).strip()
-            logger.info(f"🏷️ Applied verified category for book #{book_id}: '{category}' (API: '{meta.get('cat_name', '')}')")
-        elif not category:
-            category = custom_info.get("shamela_category") or meta.get("cat_name") or ""
+        sub_category = custom_info.get("sub_category") or custom_info.get("shamela_category") or raw_cat or ""
+        category = custom_info.get("category") or resolve_main_category(sub_category, title)
+
+        logger.info(f"🏷️ Book #{book_id}: Category='{category}' | Sub-Category='{sub_category}' (API: '{raw_cat}')")
+
+        info_text = meta.get("info", "")
+        author = custom_info.get("author") or "غير معروف"
+        if author == "غير معروف":
+            m_author = re.search(r"المؤلف:\s*(.*?)(?:\n|\(ت|$)", info_text)
+            if m_author:
+                author = m_author.group(1).strip()
+
+        death = custom_info.get("author_death")
+        if not death:
+            m_death = re.search(r"\(ت\s*([\d٠-٩]+)[^\)]*\)", info_text)
+            if m_death:
+                d_str = m_death.group(1).strip()
+                t_map = str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789")
+                death = d_str.translate(t_map) + "هـ"
+
         headings = meta_json.get("indexes", {}).get("headings", [])
 
         if not headings:
@@ -400,7 +504,8 @@ async def process_book(book_id: int, qdrant: StandaloneQdrantIngestor, model: BG
             current_hierarchy.append(h_title)
 
             start_page = h.get("page", 1)
-            end_page = headings[i + 1].get("page", start_page) if i + 1 < len(headings) else start_page + 10
+            total_pages = len(raw_pages)
+            end_page = headings[i + 1].get("page", start_page) if i + 1 < len(headings) else max(start_page, total_pages)
 
             # Precise Heading Slicing: trim start_page before heading and end_page after next heading
             next_h_title = headings[i + 1].get("title", "") if i + 1 < len(headings) else None
@@ -415,9 +520,21 @@ async def process_book(book_id: int, qdrant: StandaloneQdrantIngestor, model: BG
             # Clean raw HTML artifacts and preserve paragraph formatting
             clean_node_text = clean_turath_text(node_text)
 
+            # Check if this node is an empty structural container (e.g. title-only or < 3 body words)
+            clean_s = ArabicTextNormalizer.clean(clean_node_text)
+            clean_t = ArabicTextNormalizer.clean(h_title)
+            s_words = clean_s.split()
+            t_words = set(clean_t.split())
+            body_words = [w for w in s_words if w not in t_words]
+
+            if len(body_words) < 3:
+                # Structural container node (folder header) with no independent text (e.g. 'مقدمة' or 'تمهيد' banner)
+                # It does NOT generate chunks, but its title is already part of current_hierarchy for its children!
+                continue
+
             # Context injection prefix
             trail = " > ".join([x for x in current_hierarchy if x])
-            context_prefix = f"الكتاب: {title} | التصنيف: {category} | المسار: {trail}"
+            context_prefix = f"الكتاب: {title} | التصنيف: {category} | المسار: {trail} | الصفحات: ص {start_page} إلى ص {end_page}"
 
             # Child chunking: 400 words per chunk preserving paragraph layout
             child_slices = chunk_preserving_paragraphs(
@@ -443,11 +560,16 @@ async def process_book(book_id: int, qdrant: StandaloneQdrantIngestor, model: BG
                     "start_page": start_page,
                     "end_page": end_page,
                     "chapter_title": h_title,
+                    "next_chapter_title": next_h_title or "",
                     "hierarchy": [x for x in current_hierarchy if x],
                     "content": child_text,
                     "metadata": {
                         "book_title": title,
-                        "category": category
+                        "author": author,
+                        "author_death": death,
+                        "category": category,
+                        "sub_category": sub_category,
+                        "chapter_url": f"https://app.turath.io/book/{book_id}?page={start_page}"
                     }
                 })
 

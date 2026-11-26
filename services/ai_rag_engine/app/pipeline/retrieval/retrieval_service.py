@@ -28,39 +28,21 @@ from services.ai_rag_engine.app.infrastructure.qdrant_db.qdrant_router import qd
 from services.ai_rag_engine.app.pipeline.retrieval.dense_retriever import DenseRetriever
 from services.ai_rag_engine.app.pipeline.retrieval.sparse_retriever import SparseRetriever
 from services.ai_rag_engine.app.pipeline.retrieval.hybrid_search import HybridRetriever
+from services.ai_rag_engine.app.config.settings import settings
+from services.ai_rag_engine.app.models.embedding_models.factory import get_embedding_model, ModelType
+from services.ai_rag_engine.app.infrastructure.qdrant_db.qdrant_router import qdrant_router
+from services.ai_rag_engine.app.pipeline.retrieval.dense_retriever import DenseRetriever
+from services.ai_rag_engine.app.pipeline.retrieval.sparse_retriever import SparseRetriever
+from services.ai_rag_engine.app.pipeline.retrieval.hybrid_search import HybridRetriever
 from services.ai_rag_engine.app.pipeline.retrieval.parent_child import ParentChildRetriever, RetrievedParent
-from services.ai_rag_engine.app.pipeline.retrieval.parent_child_v2 import ParentChildRetrieverV2
-from services.ai_rag_engine.app.infrastructure.sqlite_db.sqlite_manager import TurathDBManager
-from services.ai_rag_engine.app.infrastructure.hf_data.hf_data_manager import HFDataManager
 
 logger = logging.getLogger(__name__)
 
 class RetrievalService:
     def __init__(self):
-        logger.info(f"[RetrievalService] Initializing RetrievalService | Backend: '{settings.RAG_STORAGE_BACKEND}'")
+        logger.info("[RetrievalService] Initializing RetrievalService (Mongo Hybrid)")
         self.embedding_model = get_embedding_model(ModelType.BGE_M3)
-        self.storage_backend = settings.RAG_STORAGE_BACKEND
         self._retrievers: Dict[str, Any] = {}
-        self._sqlite_manager: Optional[TurathDBManager] = None
-        self._hf_data_manager: Optional[HFDataManager] = None
-
-        if self.storage_backend == "hf_data":
-            logger.info("[RetrievalService] Mode is 'hf_data'. Initializing Hugging Face Data manager.")
-            self._hf_data_manager = HFDataManager(
-                repo_id=settings.HF_DATASET_REPO,
-                token=settings.HF_TOKEN,
-                local_db_path=settings.SQLITE_DB_PATH or None
-            )
-
-    def _get_sqlite_manager(self) -> TurathDBManager:
-        if self._sqlite_manager is None:
-            db_path = None
-            if self._hf_data_manager:
-                db_path = self._hf_data_manager.ensure_local_db()
-            elif settings.SQLITE_DB_PATH:
-                db_path = settings.SQLITE_DB_PATH
-            self._sqlite_manager = TurathDBManager(db_path=db_path)
-        return self._sqlite_manager
 
     def _get_or_create_retriever(self, domain: str):
         if domain in self._retrievers:
@@ -75,38 +57,18 @@ class RetrievalService:
             dense_top_k_multiplier=settings.RAG_DENSE_MULTIPLIER
         )
         
-        # ── Dual-Path Strategy ──────────────────────────────────────────────
-        if self.storage_backend == "hf_data":
-            logger.info(f"[RetrievalService] Creating ParentChildRetrieverV2 (HF Data / SQLite) for domain='{domain}'")
-            sqlite_mgr = self._get_sqlite_manager()
-            parent_retriever = ParentChildRetrieverV2(
-                hybrid_retriever=hybrid_retriever,
-                sqlite_manager=sqlite_mgr,
-                child_top_k=getattr(settings, "RAG_SINGLE_QUERY_CHILD_TOP_K", 20)
-            )
-        else:
-            # Default "mongo" path (Production unchanged)
-            logger.info(f"[RetrievalService] Creating ParentChildRetriever (MongoDB) for domain='{domain}'")
-            parent_retriever = ParentChildRetriever(
-                hybrid_retriever=hybrid_retriever,
-                env_vars=dict(os.environ),
-                child_top_k=getattr(settings, "RAG_SINGLE_QUERY_CHILD_TOP_K", 20)
-            )
+        logger.info(f"[RetrievalService] Creating ParentChildRetriever (MongoDB) for domain='{domain}'")
+        parent_retriever = ParentChildRetriever(
+            hybrid_retriever=hybrid_retriever,
+            env_vars=dict(os.environ),
+            child_top_k=getattr(settings, "RAG_SINGLE_QUERY_CHILD_TOP_K", 20)
+        )
 
         self._retrievers[domain] = parent_retriever
         return parent_retriever
 
     async def warm_up_all(self):
         """Eagerly load and connect clients asynchronously."""
-        if self.storage_backend == "hf_data":
-            logger.info("[RetrievalService] Starting eager warmup for HF Data mode")
-            if self._hf_data_manager:
-                await asyncio.to_thread(self._hf_data_manager.ensure_local_db)
-            self._get_sqlite_manager()
-            logger.info("[RetrievalService] HF Data mode warmup complete! (Skipped 12 MongoDB clusters)")
-            return
-
-        # Old Mongo warmup path
         logger.info("[RetrievalService] Starting eager warmup for all MongoDB databases")
         sem = asyncio.Semaphore(2)
 

@@ -12,7 +12,7 @@ from typing import List, Dict, Any, Optional
 from .cdn_fetcher import TurathCDNFetcher
 from .toc_parser import TurathTOCParser
 from .hierarchy_injector import TurathHierarchyInjector
-from .heading_slicer import TurathHeadingAnchorSlicer
+from .heading_slicer import TurathHeadingAnchorSlicer, ArabicTextNormalizer
 from ..models import TurathNodeBoundary
 
 logger = logging.getLogger(__name__)
@@ -36,7 +36,7 @@ class TurathBookInspector:
         """
         try:
             book_meta, titletree = await self.fetcher.fetch_book_meta_and_toc(book_id)
-            boundaries = TurathTOCParser.parse_boundaries(titletree)
+            boundaries = TurathTOCParser.parse_boundaries(titletree, total_pages=book_meta.total_pages)
         except Exception as net_err:
             logger.warning(f"Could not fetch live TOC for book {book_id}: {net_err}. Providing fallback.")
             return {
@@ -96,7 +96,7 @@ class TurathBookInspector:
         its character offset in the original, and direct links to App.Turath.io reader.
         """
         book_meta, titletree, raw_pages = await self.fetcher.fetch_book_bundle(book_id)
-        boundaries = TurathTOCParser.parse_boundaries(titletree)
+        boundaries = TurathTOCParser.parse_boundaries(titletree, total_pages=len(raw_pages))
 
         if not boundaries:
             raise ValueError(f"Book {book_id} has no valid table of contents.")
@@ -122,6 +122,18 @@ class TurathBookInspector:
 
             # Clean raw HTML artifacts (like <span data-type="title">, </span>) and preserve clean paragraph structure
             original_chapter_text = self._clean_turath_text(raw_sliced_text)
+
+            # Check if this node is an empty structural container (e.g. title-only or < 3 body words)
+            clean_s = ArabicTextNormalizer.clean(original_chapter_text)
+            clean_t = ArabicTextNormalizer.clean(node.title)
+            s_words = clean_s.split()
+            t_words = set(clean_t.split())
+            body_words = [w for w in s_words if w not in t_words]
+
+            if len(body_words) < 3:
+                # Structural container node (folder header) with no independent text (e.g. 'مقدمة' or 'تمهيد' banner)
+                # It does NOT generate chunks, but its title is already part of node.hierarchy for its children!
+                continue
 
             turath_chapter_url = f"https://app.turath.io/book/{book_id}?page={node.start_page}"
 
@@ -224,48 +236,49 @@ class TurathBookInspector:
         fallback_title: str = ""
     ) -> List[str]:
         """
-        Chunks text while strictly preserving newlines, bullet points, and paragraph structure.
-        Ensures chunks look organized and pleasant to read.
+        Slices text into Child Chunks following the exact RAG ParentChildChunker methodology:
+        - Target: 400 words per chunk with exactly 50 words sliding overlap.
+        - Margin Exception: If total words <= 400 * 1.2 (480 words), keeps as 1 single chunk without fragmentation.
+        - Paragraph Preservation: Slices character spans directly from the original text,
+          preserving all newlines, indents, and paragraph structures.
         """
-        if not text:
-            return [fallback_title] if fallback_title else []
+        if not text or not text.strip():
+            return []
 
-        words_count = len(text.split())
-        if words_count <= max_words + 50:
-            return [text]
+        import re
+        matches = list(re.finditer(r'\S+', text))
+        total_words = len(matches)
+        if total_words == 0:
+            return []
 
-        lines = text.split("\n")
+        margin = int(max_words * 1.2)  # 480 words: generous margin for chapters close to 400 words
+
+        # If chapter is close to 400 words (up to 480 words), keep as a single chunk
+        if total_words <= margin:
+            return [text.strip()]
+
         chunks: List[str] = []
-        curr_lines: List[str] = []
-        curr_words = 0
+        start_w = 0
 
-        for line in lines:
-            line_w_count = len(line.split())
-            if curr_words + line_w_count > max_words and curr_lines:
-                chunk_str = "\n".join(curr_lines).strip()
-                if chunk_str:
-                    chunks.append(chunk_str)
+        while start_w < total_words:
+            remaining_words = total_words - start_w
 
-                # Keep overlap lines from the tail
-                overlap_lines: List[str] = []
-                overlap_cnt = 0
-                for prev_l in reversed(curr_lines):
-                    w_c = len(prev_l.split())
-                    if overlap_cnt + w_c <= overlap_words:
-                        overlap_lines.insert(0, prev_l)
-                        overlap_cnt += w_c
-                    else:
-                        break
-                curr_lines = overlap_lines
-                curr_words = overlap_cnt
+            # If remaining tail is within the margin, absorb it into the final chunk
+            if remaining_words <= margin:
+                end_w = total_words
+            else:
+                end_w = start_w + max_words
 
-            curr_lines.append(line)
-            curr_words += line_w_count
-
-        if curr_lines:
-            chunk_str = "\n".join(curr_lines).strip()
+            char_start = matches[start_w].start()
+            char_end = matches[end_w - 1].end()
+            chunk_str = text[char_start:char_end].strip()
             if chunk_str:
                 chunks.append(chunk_str)
 
-        return chunks if chunks else [text]
+            if end_w >= total_words:
+                break
+
+            start_w = end_w - overlap_words
+
+        return chunks if chunks else [text.strip()]
 

@@ -135,9 +135,9 @@ class TurathChunkBatcher:
                             "book_title": book_meta.title,
                             "author": book_meta.author,
                             "author_death": book_meta.author_death,
-                            "domain": book_meta.domain,
-                            "madhhab": book_meta.madhhab,
-                            "category": book_meta.category
+                            "category": book_meta.category,
+                            "sub_category": getattr(book_meta, "sub_category", "") or book_meta.category,
+                            "chapter_url": f"https://app.turath.io/book/{book_id}?page={node.start_page}"
                         }
                     }
 

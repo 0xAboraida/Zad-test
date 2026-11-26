@@ -78,13 +78,21 @@ logging.basicConfig(level=logging.INFO, handlers=[handler], force=True)
 logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("google_genai").setLevel(logging.WARNING)
 
+from services.ai_rag_engine.app.config.engine_runtime import engine_manager
+from services.ai_rag_engine.app.turath_rag.api.routes import router as turath_rag_router
+
 logger = logging.getLogger(__name__)
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Eagerly initialize MongoDB connections so first user request doesn't suffer 30s delay
-    await retrieval_service.warm_up_all()
+    active_mode = engine_manager.get_mode()
+    # Eagerly initialize MongoDB connections in background ONLY if mongo is needed ('mongo' or 'auto')
+    if active_mode in ["mongo", "auto"]:
+        logger.info(f"⏳ Warming up MongoDB clusters in background for active engine mode: [{active_mode.upper()}]...")
+        asyncio.create_task(retrieval_service.warm_up_all())
+    else:
+        logger.info("⚡ Turath Stateless mode active: Skipping MongoDB warmup (0% Mongo footprint).")
     
-    logger.info("\n✅ Zad-AI RAG Backend Engine Startup Complete! Ready to serve requests.\n")
+    logger.info(f"\n✅ Zad-AI RAG Backend Engine Startup Complete! Active Engine: [{active_mode.upper()}]. Ready to serve requests.\n")
     yield
     
     logger.info("🛑 Shutting down.")
@@ -103,10 +111,18 @@ app.add_middleware(
 # Mount all versioned routes from the central router registry
 app.include_router(api_router, prefix="/api")
 
+# Mount Turath Stateless Multi-Cluster RAG Router (available at /api/v1/turath-rag/...)
+app.include_router(turath_rag_router)
+
 
 @app.get("/", tags=["health"])
+@app.get("/health", tags=["health"])
 def health_check():
-    return {"status": "Zad-AI Engine is running"}
+    return {
+        "status": "healthy",
+        "service": "Zad-AI RAG Engine",
+        "mode": engine_manager.get_mode(),
+    }
 
 @app.get("/test", tags=["dev"], response_class=HTMLResponse)
 def test_ui():

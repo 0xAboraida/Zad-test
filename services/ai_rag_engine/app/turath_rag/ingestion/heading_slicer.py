@@ -10,6 +10,7 @@ Guarantees a zero-loss fallback if anchors are ambiguous or missing.
 """
 
 import re
+import html
 import logging
 from typing import List, Optional
 
@@ -35,8 +36,11 @@ class ArabicTextNormalizer:
         """Removes tashkeel, tatweel, punctuation, and normalizes alef/hamza."""
         if not text:
             return ""
+        # 0. Remove HTML tags if present (e.g. <span data-type="title">)
+        t = re.sub(r'<[^>]+>', ' ', text)
+
         # 1. Remove Tashkeel & Tatweel
-        t = cls.TASHKEEL_REGEX.sub("", text)
+        t = cls.TASHKEEL_REGEX.sub("", t)
         t = cls.TATWEEL_REGEX.sub("", t)
 
         # 2. Normalize Alef variants
@@ -69,8 +73,8 @@ class TurathHeadingAnchorSlicer:
 
     def find_anchor_index(self, page_text: str, heading_title: str) -> Optional[int]:
         """
-        Locates the character start offset of a heading title inside a page text.
-        Returns the character index in the ORIGINAL page_text, or None if not confidently found.
+        Locates the character start offset of a true heading anchor inside page_text.
+        Prioritizes standalone heading lines over casual inline mentions in prose.
         """
         if not page_text or not heading_title:
             return None
@@ -79,38 +83,51 @@ class TurathHeadingAnchorSlicer:
         if not clean_heading:
             return None
 
-        # 1. Direct substring match on original text
-        direct_idx = page_text.find(heading_title.strip())
-        if direct_idx != -1:
-            return direct_idx
-
-        # 2. Normalized text search with line-by-line scanning
         lines = page_text.split("\n")
-        curr_offset = 0
         heading_words = [w for w in clean_heading.split() if len(w) > 1]
         distinctive_words = [w for w in heading_words if w not in self.GENERIC_WORDS]
 
+        # PASS 1: Prioritize Standalone Heading Lines or lines dedicated to the heading
+        # This prevents picking up inline citations (e.g. 'فانظر لباب الفدية حيث قال:')
+        best_exact_offset = None
+        c_off = 0
         for line in lines:
-            clean_line = ArabicTextNormalizer.clean(line)
-            if not clean_line:
-                curr_offset += len(line) + 1
+            clean_l = ArabicTextNormalizer.clean(line)
+            if clean_l == clean_heading or clean_l == clean_heading + ":":
+                return c_off
+            # Starts with heading and line has short title-like length
+            if clean_l.startswith(clean_heading) and len(clean_l.split()) <= len(heading_words) + 3:
+                if best_exact_offset is None:
+                    best_exact_offset = c_off
+            c_off += len(line) + 1
+
+        if best_exact_offset is not None:
+            return best_exact_offset
+
+        # PASS 2: Line containing full heading phrase
+        c_off = 0
+        for line in lines:
+            clean_l = ArabicTextNormalizer.clean(line)
+            if clean_heading in clean_l:
+                return c_off
+            c_off += len(line) + 1
+
+        # PASS 3: Distinctive words matching on title-like line
+        c_off = 0
+        for line in lines:
+            clean_l = ArabicTextNormalizer.clean(line)
+            if not clean_l:
+                c_off += len(line) + 1
                 continue
-
-            # Check full phrase in line
-            if clean_heading in clean_line:
-                return curr_offset
-
-            # Check distinctive words matching
             if distinctive_words:
-                match_distinctive = sum(1 for w in distinctive_words if w in clean_line)
+                match_distinctive = sum(1 for w in distinctive_words if w in clean_l)
                 if match_distinctive == len(distinctive_words):
-                    return curr_offset
+                    return c_off
             elif len(heading_words) >= self.min_match_words:
-                match_count = sum(1 for w in heading_words if w in clean_line)
+                match_count = sum(1 for w in heading_words if w in clean_l)
                 if match_count == len(heading_words):
-                    return curr_offset
-
-            curr_offset += len(line) + 1
+                    return c_off
+            c_off += len(line) + 1
 
         return None
 
@@ -118,19 +135,37 @@ class TurathHeadingAnchorSlicer:
     def clean_turath_html(cls, text: str) -> str:
         """
         Cleans raw Turath HTML markup:
-        - Transforms heading title spans cleanly into brackets: 【فصل ...】
-        - Strips any remaining HTML tags and formats line spacing cleanly.
+        - Unescapes HTML entities (&quot; -> ", &amp; -> &, etc.)
+        - Transforms footnote separators into: 【الهامش / الحاشية】:
+        - Strips HTML tags cleanly without inserting artificial brackets into words
+        - Normalizes line spacing cleanly.
         """
         if not text:
             return ""
-        # Transform heading spans cleanly into brackets: <span ...>[...]</span> -> 【...】
-        t = re.sub(r'<span[^>]*data-type=["\']title["\'][^>]*>\s*\[?(.*?)\]?\s*</span>', r'【\1】\n', text)
-        # Remove any other leftover HTML tags
+        # 1. Unescape HTML entities (&quot;, &amp;, &lt;, &gt;, etc.)
+        t = html.unescape(text)
+        # 2. Transform footnote separators (underscores, dashes, hr tags)
+        t = re.sub(r'(?:<hr[^>]*>|\n\s*[_–—\-]{3,}\s*\n)', r'\n\n【الهامش / الحاشية】:\n', t)
+        # 3. Strip all HTML tags cleanly
         t = re.sub(r'</?[a-zA-Z0-9]+[^>]*>', '', t)
-        # Clean extra spaces
+        # 4. Clean extra spaces
         t = re.sub(r'[ \t]+', ' ', t)
         t = re.sub(r'\n{3,}', '\n\n', t)
         return t.strip()
+
+    @classmethod
+    def format_page_slice(cls, text: str, page_num: int) -> str:
+        """
+        Formats a sliced page snippet:
+        1. Converts heading title spans cleanly into brackets: 【...】
+        2. Converts footnote separators into clear header: 【الهامش / الحاشية】:
+        3. Strips remaining HTML tags and formats line spacing cleanly.
+        4. Prefixes explicit page marker: [ص: {page_num}]
+        """
+        cleaned = cls.clean_turath_html(text)
+        if not cleaned:
+            return ""
+        return f"[ص: {page_num}]\n{cleaned}"
 
     def slice_section(
         self,
@@ -144,8 +179,9 @@ class TurathHeadingAnchorSlicer:
         Slices the exact section content from raw_pages with zero boundary leakage.
         - Trims start_page before current_title
         - Trims end_page before next_title OR before any next title span tag
+        - Tags each page with [ص: X]
+        - Explicitly distinguishes footnotes with 【الهامش / الحاشية】:
         - Preserves intermediate text while preventing subsequent chapter leakage
-        - Cleans HTML tags cleanly
         """
         if not raw_pages:
             return current_title
@@ -165,57 +201,47 @@ class TurathHeadingAnchorSlicer:
             s_pos = anchor_start if anchor_start is not None else 0
 
             # Find next title anchor if provided
-            anchor_end = None
             if next_title:
                 anchor_end = self.find_anchor_index(page_text, next_title)
+                if anchor_end is not None:
+                    if anchor_end <= s_pos:
+                        # Co-located headings (e.g. مقدمة and مقدمة الطبعة الثانية at the same offset)
+                        # Zero body text exists between them -> Empty Container Node
+                        return ""
+                    else:
+                        sliced = page_text[s_pos:anchor_end].strip()
+                        return self.format_page_slice(sliced, start_page)
 
             # If next_title is NOT provided or not found, locate the NEXT title span on the same page
-            if anchor_end is None or anchor_end <= s_pos:
-                next_span_match = re.search(r'<span[^>]*data-type=["\']title["\'][^>]*>', page_text[s_pos + 15:])
-                if next_span_match:
-                    anchor_end = s_pos + 15 + next_span_match.start()
+            next_span_match = re.search(r'<span[^>]*data-type=["\']title["\'][^>]*>', page_text[s_pos + 15:])
+            if next_span_match:
+                e_pos = s_pos + 15 + next_span_match.start()
+                sliced = page_text[s_pos:e_pos].strip()
+                return self.format_page_slice(sliced, start_page)
 
-            e_pos = anchor_end if (anchor_end is not None and anchor_end > s_pos) else len(page_text)
-            sliced = page_text[s_pos:e_pos].strip()
-            return self.clean_turath_html(sliced) if sliced else self.clean_turath_html(page_text)
+            sliced = page_text[s_pos:].strip()
+            return self.format_page_slice(sliced, start_page)
 
         # Scenario B: Section spans MULTIPLE pages
         collected_parts: List[str] = []
 
-        # 1. Start page: slice from current_title anchor onwards
+        # 1. Start page: slice from current_title anchor onwards to the end of the start page
         first_page_text = raw_pages[start_idx]
         anchor_start = self.find_anchor_index(first_page_text, current_title)
         s_pos = anchor_start if anchor_start is not None else 0
+        p1_slice = self.format_page_slice(first_page_text[s_pos:].strip(), start_page)
+        if p1_slice:
+            collected_parts.append(p1_slice)
 
-        # Check if the chapter actually finished early on the very first page
-        early_end = None
-        if next_title:
-            early_end = self.find_anchor_index(first_page_text, next_title)
-        if early_end is None or early_end <= s_pos:
-            next_span_match = re.search(r'<span[^>]*data-type=["\']title["\'][^>]*>', first_page_text[s_pos + 15:])
-            if next_span_match:
-                early_end = s_pos + 15 + next_span_match.start()
-
-        if early_end is not None and early_end > s_pos:
-            # Chapter started and finished on the first page!
-            return self.clean_turath_html(first_page_text[s_pos:early_end].strip())
-
-        collected_parts.append(first_page_text[s_pos:].strip())
-
-        # 2. Intermediate pages: check if next title span appeared
-        section_ended = False
+        # 2. Intermediate pages: full page text with page numbers and footnote headers
         for p_idx in range(start_idx + 1, end_idx - 1):
             if p_idx < num_pages:
-                p_text = raw_pages[p_idx].strip()
-                span_match = re.search(r'<span[^>]*data-type=["\']title["\'][^>]*>', p_text)
-                if span_match:
-                    collected_parts.append(p_text[:span_match.start()].strip())
-                    section_ended = True
-                    break
-                collected_parts.append(p_text)
+                mid_slice = self.format_page_slice(raw_pages[p_idx].strip(), p_idx + 1)
+                if mid_slice:
+                    collected_parts.append(mid_slice)
 
         # 3. End page: slice up to next_title anchor or next title span
-        if not section_ended and end_idx - 1 > start_idx and end_idx - 1 < num_pages:
+        if end_idx - 1 > start_idx and end_idx - 1 < num_pages:
             last_page_text = raw_pages[end_idx - 1]
             anchor_end = None
             if next_title:
@@ -227,11 +253,12 @@ class TurathHeadingAnchorSlicer:
 
             if anchor_end is not None:
                 trimmed = last_page_text[:anchor_end].strip()
-                if trimmed:
-                    collected_parts.append(trimmed)
             else:
-                collected_parts.append(last_page_text.strip())
+                trimmed = last_page_text.strip()
 
-        final_text = "\n\n".join(p for p in collected_parts if p).strip()
-        cleaned = self.clean_turath_html(final_text)
-        return cleaned if cleaned else current_title
+            end_slice = self.format_page_slice(trimmed, end_page)
+            if end_slice:
+                collected_parts.append(end_slice)
+
+        final_text = "\n\n".join(collected_parts).strip()
+        return final_text if final_text else current_title

@@ -28,7 +28,13 @@ from services.ai_rag_engine.app.pipeline.generation.citations import (
 )
 from services.ai_rag_engine.app.pipeline.retrieval.parent_child import RetrievedParent
 from langchain_core.messages import HumanMessage, SystemMessage, AIMessage
-from services.ai_rag_engine.app.config.key_manager import gemini_key_manager
+from services.ai_rag_engine.app.config.key_manager import (
+    UserApiKeyError,
+    classify_user_key_exception,
+    gemini_key_manager,
+    is_using_user_keys,
+    redact_api_keys,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -50,7 +56,10 @@ class LLMService:
         provider = (provider_name or "").strip().lower()
 
         if provider == "gemini":
+            byok_active = is_using_user_keys()
             all_keys = gemini_key_manager.get_all_keys()
+            if byok_active and not all_keys:
+                raise UserApiKeyError(*classify_user_key_exception(None))
             if not all_keys:
                 all_keys = [""]
             last_e = None
@@ -71,9 +80,15 @@ class LLMService:
                     return True, "".join(text_parts), current_llm_model, None
                 except Exception as e:
                     logger.warning(
-                        f"[LLMService] Gemini attempt #{attempt+1} failed: {str(e)[:150]}..."
+                        f"[LLMService] Gemini attempt #{attempt+1} failed: {redact_api_keys(str(e)[:150])}..."
                     )
                     last_e = e
+
+            if byok_active:
+                status_code, err_msg = classify_user_key_exception(last_e)
+                logger.warning(f"[LLMService] All user Gemini keys failed (HTTP {status_code}); skipping fallbacks.")
+                raise UserApiKeyError(status_code, err_msg)
+
             return False, "", None, last_e
 
         # Other providers: mistral, groq, openai
@@ -138,7 +153,8 @@ class LLMService:
         )
 
         # 3. Generate the response with dynamic primary and fallback providers
-        primary_provider = getattr(settings, "PRIMARY_PROVIDER", "gemini").lower()
+        byok_active = is_using_user_keys()
+        primary_provider = "gemini" if byok_active else getattr(settings, "PRIMARY_PROVIDER", "gemini").lower()
         fallback_provider = getattr(settings, "FALLBACK_PROVIDER", "groq").lower()
 
         logger.info(

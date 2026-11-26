@@ -90,6 +90,12 @@ try:
 except Exception as e:
     print(f"Warning: Could not mount turath_rag router: {e}")
 
+try:
+    from services.ai_rag_engine.app.api.v1.endpoints.admin_engine import router as admin_engine_router
+    app.include_router(admin_engine_router, prefix="/api")
+except Exception as e:
+    print(f"Warning: Could not mount admin_engine router: {e}")
+
 classifier = ZadClassifier()
 preprocessor = QueryPreprocessor()
 

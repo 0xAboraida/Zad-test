@@ -208,6 +208,20 @@ def match_canonical_book(name: Optional[str]) -> Optional[str]:
     cleaned = name.strip().lower()
     if cleaned in BOOK_ALIASES_MAP:
         return BOOK_ALIASES_MAP[cleaned]
+
+    # Check active Turath catalog as well
+    try:
+        from services.ai_rag_engine.app.config.turath_catalog_manager import turath_catalog_manager
+        for b in turath_catalog_manager.get_all_books():
+            c_title = b.get("title", "")
+            if c_title.strip().lower() == cleaned:
+                return c_title
+            for al in b.get("aliases", []):
+                if al.strip().lower() == cleaned:
+                    return c_title
+    except Exception:
+        pass
+
     # Substring matching
     for alias, canonical in BOOK_ALIASES_MAP.items():
         if len(alias) >= 4 and (alias in cleaned or cleaned in alias):
@@ -230,9 +244,23 @@ def get_schema_for_domain(domain: str):
     elif domain not in DOMAIN_BOOKS:
         domain_key = "فقه"
     
-    books_list = DOMAIN_BOOKS.get(domain_key, [])
-    authors_list = DOMAIN_AUTHORS.get(domain_key, [])
-    
+    books_list = list(DOMAIN_BOOKS.get(domain_key, []))
+    authors_list = list(DOMAIN_AUTHORS.get(domain_key, []))
+
+    # Dynamically inject books and authors from the active Turath Qdrant catalog
+    try:
+        from services.ai_rag_engine.app.config.turath_catalog_manager import turath_catalog_manager
+        t_books = turath_catalog_manager.get_books_by_domain(domain_key)
+        t_authors = turath_catalog_manager.get_authors_by_domain(domain_key)
+        for tb in t_books:
+            if tb and tb not in books_list:
+                books_list.append(tb)
+        for ta in t_authors:
+            if ta and ta not in authors_list:
+                authors_list.append(ta)
+    except Exception as ce:
+        logger.debug(f"[DYNAMIC SCHEMA] Turath catalog merge notice: {ce}")
+
     logger.info(f"[DYNAMIC SCHEMA] Generating schema for domain '{domain_key}'. Injecting {len(books_list)} allowed books and {len(authors_list)} allowed authors.")
     
     if not books_list:

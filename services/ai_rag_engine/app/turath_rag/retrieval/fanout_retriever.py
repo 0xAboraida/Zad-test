@@ -28,6 +28,8 @@ class TurathFanoutRetriever:
     and synthesizing live parents with zero disk storage and detailed execution logs.
     """
 
+    _verified_collections: set = set()
+
     def __init__(
         self,
         cluster_managers: Dict[str, TurathQdrantManager],
@@ -43,7 +45,10 @@ class TurathFanoutRetriever:
         sparse_query: Optional[Dict[str, float]],
         top_k: int,
         book_id: Optional[int] = None,
-        author: Optional[str] = None
+        author: Optional[Any] = None,
+        book_title: Optional[Any] = None,
+        domain: Optional[str] = None,
+        madhhab: Optional[str] = None
     ) -> List[Dict[str, Any]]:
         """Searches a single collection on its assigned cluster via async client."""
         cluster_id = TurathCollectionRegistry.get_cluster_for_collection(collection_name)
@@ -52,18 +57,53 @@ class TurathFanoutRetriever:
             return []
 
         try:
-            exists = await qdrant.async_client.collection_exists(collection_name)
-            if not exists:
-                return []
+            if collection_name not in self._verified_collections:
+                exists = await qdrant.async_client.collection_exists(collection_name)
+                if not exists:
+                    return []
+                self._verified_collections.add(collection_name)
 
             from qdrant_client.http import models
 
             conditions = []
             if book_id:
                 conditions.append(models.FieldCondition(key="book_id", match=models.MatchValue(value=book_id)))
+
+            def _build_field_condition(key: str, val: Any):
+                if not val:
+                    return None
+                if isinstance(val, (list, tuple, set)):
+                    clean_items = [str(x).strip() for x in val if x and str(x).strip()]
+                    if not clean_items:
+                        return None
+                    if len(clean_items) == 1:
+                        return models.FieldCondition(key=key, match=models.MatchValue(value=clean_items[0]))
+                    return models.FieldCondition(key=key, match=models.MatchAny(any=clean_items))
+                val_str = str(val).strip()
+                if val_str:
+                    return models.FieldCondition(key=key, match=models.MatchValue(value=val_str))
+                return None
+
             if author:
-                conditions.append(models.FieldCondition(key="metadata.author", match=models.MatchText(text=author)))
-            
+                cond_author = _build_field_condition("metadata.author", author)
+                if cond_author:
+                    conditions.append(cond_author)
+
+            if book_title:
+                cond_book = _build_field_condition("metadata.book_title", book_title)
+                if cond_book:
+                    conditions.append(cond_book)
+
+            if domain:
+                cond_domain = _build_field_condition("metadata.category", domain) or _build_field_condition("metadata.domain", domain)
+                if cond_domain:
+                    conditions.append(cond_domain)
+
+            if madhhab:
+                cond_madhhab = _build_field_condition("metadata.sub_category", madhhab) or _build_field_condition("metadata.madhhab", madhhab)
+                if cond_madhhab:
+                    conditions.append(cond_madhhab)
+
             query_filter = models.Filter(must=conditions) if conditions else None
 
             # Execute query_points for dense vector search
@@ -77,6 +117,22 @@ class TurathFanoutRetriever:
             )
             points = res.points if hasattr(res, "points") else (res or [])
 
+            # Filter fallback: if strict metadata filter matched 0 points, fallback to broad search
+            if not points and query_filter:
+                logger.warning(
+                    f"[TurathFanoutRetriever] Strict filters on {collection_name} returned 0 results. "
+                    "Triggering broad semantic search fallback (filters=None)."
+                )
+                fallback_res = await qdrant.async_client.query_points(
+                    collection_name=collection_name,
+                    query=dense_query,
+                    using="dense",
+                    query_filter=None,
+                    limit=top_k,
+                    with_payload=True
+                )
+                points = fallback_res.points if hasattr(fallback_res, "points") else (fallback_res or [])
+
             results = []
             for p in points:
                 payload = p.payload or {}
@@ -88,6 +144,7 @@ class TurathFanoutRetriever:
                     "start_page": payload.get("start_page", 1),
                     "end_page": payload.get("end_page", 1),
                     "chapter_title": payload.get("chapter_title", ""),
+                    "next_chapter_title": payload.get("next_chapter_title", ""),
                     "hierarchy": payload.get("hierarchy", []),
                     "fallback_content": payload.get("content", "") or payload.get("clean_content", ""),
                     "metadata": payload.get("metadata", {}),
@@ -107,15 +164,16 @@ class TurathFanoutRetriever:
         target_cluster: Optional[str] = None,
         target_collection: Optional[str] = None,
         book_id: Optional[int] = None,
-        author: Optional[str] = None,
+        book_title: Optional[Any] = None,
+        author: Optional[Any] = None,
         domain: Optional[str] = None,
         madhhab: Optional[str] = None,
         child_top_k: int = 15,
         parent_top_k: int = 5
-    ) -> Tuple[List[RetrievedParentLive], List[str]]:
+    ) -> Tuple[List[RetrievedParentLive], List[Dict[str, Any]], List[str]]:
         """
         Executes parallel multi-collection retrieval and enriches with live Turath parents.
-        Returns: (enriched_parents, execution_logs)
+        Returns: (enriched_parents, formatted_children, execution_logs)
         """
         logs: List[str] = []
         t0 = time.time()
@@ -139,10 +197,12 @@ class TurathFanoutRetriever:
                 logs.append(f"🌐 [{(time.time()-t0)*1000:.1f}ms] توجيه الاستعلام عبر المجموعات النشطة: {target_collections}")
 
         # Filter info log
-        if book_id or author:
+        if book_id or author or book_title or madhhab:
             filter_desc = []
             if book_id: filter_desc.append(f"كتاب رقم: {book_id}")
+            if book_title: filter_desc.append(f"كتاب: {book_title}")
             if author: filter_desc.append(f"مؤلف: {author}")
+            if madhhab: filter_desc.append(f"مذهب: {madhhab}")
             logs.append(f"🛡️ [{(time.time()-t0)*1000:.1f}ms] تطبيق فلاتر الميتاداتا: {', '.join(filter_desc)}")
 
         # 2. Fire concurrent queries in parallel across collections
@@ -154,7 +214,10 @@ class TurathFanoutRetriever:
                 sparse_query=sparse_query,
                 top_k=child_top_k,
                 book_id=book_id,
-                author=author
+                author=author,
+                book_title=book_title,
+                domain=domain,
+                madhhab=madhhab
             )
             for col in target_collections
         ]
@@ -204,11 +267,16 @@ class TurathFanoutRetriever:
                     "start_page": chunk.get("start_page", 1),
                     "end_page": chunk.get("end_page", 1),
                     "chapter_title": chunk.get("chapter_title", ""),
+                    "next_chapter_title": chunk.get("next_chapter_title", ""),
+                    "target_page": chunk.get("start_page", 1),
                     "hierarchy": chunk.get("hierarchy", []),
                     "book_title": chunk.get("metadata", {}).get("book_title", ""),
                     "author": chunk.get("metadata", {}).get("author", ""),
-                    "domain": chunk.get("metadata", {}).get("domain", ""),
-                    "madhhab": chunk.get("metadata", {}).get("madhhab", ""),
+                    "category": chunk.get("metadata", {}).get("category") or chunk.get("metadata", {}).get("domain", ""),
+                    "sub_category": chunk.get("metadata", {}).get("sub_category") or chunk.get("metadata", {}).get("madhhab", ""),
+                    "domain": chunk.get("metadata", {}).get("category") or chunk.get("metadata", {}).get("domain", ""),
+                    "madhhab": chunk.get("metadata", {}).get("sub_category") or chunk.get("metadata", {}).get("madhhab", ""),
+                    "chapter_url": chunk.get("metadata", {}).get("chapter_url") or f"https://app.turath.io/book/{chunk.get('book_id', 0)}?page={chunk.get('start_page', 1)}",
                     "best_score": chunk.get("rrf_score", chunk.get("score", 0.0)),
                     "fallback_content": chunk.get("fallback_content", ""),
                     "child_ids": [chunk.get("chunk_id")]
@@ -227,6 +295,19 @@ class TurathFanoutRetriever:
         t_enrich_start = time.time()
         enriched_parents = await self.parent_fetcher.enrich_retrieved_parents(sorted_parents)
         logs.append(f"📖 [{(time.time()-t0)*1000:.1f}ms] تم جلب نصوص الأبواب الأصلية من شبكة تراث CDN (استغرق {(time.time()-t_enrich_start)*1000:.1f}ms)")
+
+        # 6. Optional Cross-Encoder Reranker
+        try:
+            from services.ai_rag_engine.app.config.engine_runtime import engine_manager
+            from services.ai_rag_engine.app.models.embedding_models.reranker import reranker_service
+            if engine_manager.get_use_reranker() and enriched_parents:
+                t_rerank_start = time.time()
+                logs.append(f"⚡ [{(time.time()-t0)*1000:.1f}ms] جاري تطبيق نموذج إعادة الترتيب الدقيق (Cross-Encoder Reranker)...")
+                enriched_parents = await reranker_service.arerank(query, enriched_parents, score_threshold=-2.0)
+                logs.append(f"🎯 [{(time.time()-t0)*1000:.1f}ms] تم الانتهاء من إعادة الترتيب بنجاح في {(time.time()-t_rerank_start)*1000:.1f}ms")
+        except Exception as re_err:
+            logger.warning(f"[TurathFanoutRetriever] Reranker notice: {re_err}")
+
         logs.append(f"✅ [{(time.time()-t0)*1000:.1f}ms] تم إنهاء عملية الاسترجاع بنجاح وإعداد {len(enriched_parents)} نتيجة جاهزة للاستشهاد!")
 
         return enriched_parents, formatted_children, logs
@@ -239,7 +320,8 @@ class TurathFanoutRetriever:
         target_cluster: Optional[str] = None,
         target_collection: Optional[str] = None,
         book_id: Optional[int] = None,
-        author: Optional[str] = None,
+        book_title: Optional[Any] = None,
+        author: Optional[Any] = None,
         domain: Optional[str] = None,
         madhhab: Optional[str] = None,
         child_top_k: int = 15,
@@ -269,8 +351,13 @@ class TurathFanoutRetriever:
                 target_collections = TurathCollectionRegistry.get_collections_for_query(domain, madhhab)
                 yield {"event": "log", "data": f"🌐 [{(time.time()-t0)*1000:.1f}ms] توجيه الاستعلام عبر المجموعات النشطة: {target_collections}"}
 
-        if book_id or author:
-            yield {"event": "log", "data": f"🛡️ [{(time.time()-t0)*1000:.1f}ms] تطبيق فلاتر الميتاداتا: {f'كتاب رقم: {book_id} ' if book_id else ''}{f'المؤلف: {author}' if author else ''}".strip()}
+        if book_id or author or book_title or madhhab:
+            filter_desc = []
+            if book_id: filter_desc.append(f"كتاب رقم: {book_id}")
+            if book_title: filter_desc.append(f"كتاب: {book_title}")
+            if author: filter_desc.append(f"مؤلف: {author}")
+            if madhhab: filter_desc.append(f"مذهب: {madhhab}")
+            yield {"event": "log", "data": f"🛡️ [{(time.time()-t0)*1000:.1f}ms] تطبيق فلاتر الميتاداتا: {', '.join(filter_desc)}"}
 
         yield {"event": "log", "data": f"☁️ [{(time.time()-t0)*1000:.1f}ms] جاري استعلام فهارس المتجهات في Qdrant Cloud متوازياً..."}
 
@@ -283,7 +370,10 @@ class TurathFanoutRetriever:
                 sparse_query=sparse_query,
                 top_k=child_top_k,
                 book_id=book_id,
-                author=author
+                author=author,
+                book_title=book_title,
+                domain=domain,
+                madhhab=madhhab
             )
             for col in target_collections
         ]
@@ -335,11 +425,16 @@ class TurathFanoutRetriever:
                     "start_page": chunk.get("start_page", 1),
                     "end_page": chunk.get("end_page", 1),
                     "chapter_title": chunk.get("chapter_title", ""),
+                    "next_chapter_title": chunk.get("next_chapter_title", ""),
+                    "target_page": chunk.get("start_page", 1),
                     "hierarchy": chunk.get("hierarchy", []),
                     "book_title": chunk.get("metadata", {}).get("book_title", ""),
                     "author": chunk.get("metadata", {}).get("author", ""),
-                    "domain": chunk.get("metadata", {}).get("domain", ""),
-                    "madhhab": chunk.get("metadata", {}).get("madhhab", ""),
+                    "category": chunk.get("metadata", {}).get("category") or chunk.get("metadata", {}).get("domain", ""),
+                    "sub_category": chunk.get("metadata", {}).get("sub_category") or chunk.get("metadata", {}).get("madhhab", ""),
+                    "domain": chunk.get("metadata", {}).get("category") or chunk.get("metadata", {}).get("domain", ""),
+                    "madhhab": chunk.get("metadata", {}).get("sub_category") or chunk.get("metadata", {}).get("madhhab", ""),
+                    "chapter_url": chunk.get("metadata", {}).get("chapter_url") or f"https://app.turath.io/book/{chunk.get('book_id', 0)}?page={chunk.get('start_page', 1)}",
                     "best_score": chunk.get("rrf_score", chunk.get("score", 0.0)),
                     "fallback_content": chunk.get("fallback_content", ""),
                     "child_ids": [chunk.get("chunk_id")]
@@ -364,8 +459,17 @@ class TurathFanoutRetriever:
             start_p = p.get("start_page", 1)
             end_p = p.get("end_page", start_p)
             c_title = p.get("chapter_title", "")
+            next_c_title = p.get("next_chapter_title", "")
+            target_p = p.get("target_page")
 
-            live_text = await self.parent_fetcher.fetch_parent_content(book_id_p, start_p, end_p, chapter_title=c_title)
+            live_text = await self.parent_fetcher.fetch_parent_content(
+                book_id_p,
+                start_p,
+                end_p,
+                chapter_title=c_title,
+                next_chapter_title=next_c_title,
+                target_page=target_p
+            )
             final_content = live_text if live_text.strip() else p.get("fallback_content", "")
             cleaned_content = TurathHeadingAnchorSlicer.clean_turath_html(final_content)
 

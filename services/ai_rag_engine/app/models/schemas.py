@@ -1,11 +1,11 @@
 from pydantic import BaseModel, Field
-from typing import Optional, List, Literal, Dict
+from typing import Optional, List, Literal, Dict, Union
 
 
 class ChatRequest(BaseModel):
-    """Request body for the /stream endpoint."""
+    """Request body for the /stream and /ask endpoints."""
 
-    session_id: Optional[int] = Field(None, description="Unique ID for the conversation session.")
+    session_id: Optional[Union[int, str]] = Field(None, description="Unique ID for the conversation session (int or UUID string).")
     query: str = Field(..., description="The user's current question.")
     domain: int = Field(
         ...,
@@ -17,6 +17,36 @@ class ChatRequest(BaseModel):
         default="student",
         description="Response style mode: 'student' (Detailed academic), 'student_concise' (Focused academic), 'simple' (General public), 'summary' (Concise points)"
     )
+    preferred_engine: Optional[str] = Field(
+        default=None,
+        description="Optional engine override: 'auto', 'turath', or 'mongo'. Defaults to global runtime mode."
+    )
+    user_api_keys: Optional[List[str]] = Field(
+        default=None,
+        exclude=True,
+        description="Optional request-scoped user Gemini API keys (prefer X-Gemini-Api-Keys header).",
+    )
+
+
+class ValidateKeysRequest(BaseModel):
+    """Request body for testing one or more Google AI Studio Gemini API keys."""
+
+    keys: List[str] = Field(..., min_length=1, max_length=15)
+
+
+class KeyValidationItem(BaseModel):
+    """Sanitized validation status for a single user API key (never returns raw key)."""
+
+    key_hint: str
+    status: Literal["valid", "quota_exceeded", "invalid", "error"]
+    is_valid: bool
+    message: str
+
+
+class ValidateKeysResponse(BaseModel):
+    """Batch validation result for user Gemini keys."""
+
+    results: List[KeyValidationItem]
 
 
 class HierarchyInfo(BaseModel):
@@ -43,3 +73,4 @@ class ChatResponse(BaseModel):
     answer: str
     citations: Optional[Dict[str, CitationDict]] = Field(default=None)
     context: Optional[List[dict]] = Field(default=None)
+    engine_used: Optional[str] = Field(default=None, description="The RAG engine that answered the query ('turath', 'mongo', or 'mongo (fallback)')")

@@ -26,6 +26,7 @@ Why an Orchestrator?
 """
 
 from services.ai_rag_engine.app.config.settings import settings
+from services.ai_rag_engine.app.config.key_manager import UserApiKeyError, redact_api_keys
 import time
 import logging
 from typing import AsyncGenerator, Optional
@@ -52,7 +53,7 @@ RET_TAG = f"{CYAN}[RetrievalService]{RESET}"
 HYB_TAG = f"{MAGENTA}[HybridSearch]{RESET}"
 EMB_TAG = f"{CYAN}[Embedding]{RESET}"
 
-from typing import AsyncGenerator, Optional
+from typing import AsyncGenerator, Optional, List, Dict, Any, Tuple, Union
 import datetime
 
 from services.ai_rag_engine.app.pipeline.preprocessing.question_preprocessing.query_preprocessor import (
@@ -67,6 +68,7 @@ from services.ai_rag_engine.app.pipeline.retrieval.retrieval_service import (
 )
 from services.ai_rag_engine.app.pipeline.generation.llm_service import llm_service
 from services.ai_rag_engine.app.pipeline.memory_service import memory_service
+from services.ai_rag_engine.app.config.engine_runtime import engine_manager
 
 logger = logging.getLogger(__name__)
 
@@ -78,8 +80,101 @@ class PipelineOrchestrator:
         self.retrieval_service = retrieval_service
         self.llm_service = llm_service
 
+    async def _retrieve_via_turath(
+        self,
+        queries: List[str],
+        domain: str,
+        madhhab: Optional[str] = None,
+        author: Optional[Any] = None,
+        source_book: Optional[Any] = None,
+        multi_filters: Optional[List[Dict[str, Any]]] = None,
+        custom_filters: Optional[Dict[str, Any]] = None,
+        top_k: int = 5
+    ) -> List[Any]:
+        """
+        Retrieves live parent chapters from Turath Stateless Multi-Cluster RAG (0% Mongo footprint).
+        Converts RetrievedParentLive into RetrievedParent so downstream LLM generation works seamlessly.
+        """
+        try:
+            from services.ai_rag_engine.app.turath_rag.api.routes import fanout_retriever, cluster_reg
+            from services.ai_rag_engine.app.models.embedding_models.factory import get_embedding_model
+            from services.ai_rag_engine.app.turath_rag.config import turath_config
+            from services.ai_rag_engine.app.pipeline.retrieval.parent_child import RetrievedParent
+
+            fanout_retriever.cluster_managers = cluster_reg.get_all_managers()
+            embedder = get_embedding_model()
+
+            all_parents: List[RetrievedParent] = []
+            seen_parent_ids = set()
+
+            for i, q in enumerate(queries):
+                # Extract filters specific to this query if provided
+                q_filters = (multi_filters[i] if multi_filters and i < len(multi_filters) else {}) or {}
+                if custom_filters:
+                    q_filters.update(custom_filters)
+
+                cur_author = q_filters.get("metadata.author") or q_filters.get("author") or author
+                cur_book = q_filters.get("metadata.book_title") or q_filters.get("book_title") or q_filters.get("source_book") or source_book
+                cur_madhhab = q_filters.get("metadata.madhhab") or q_filters.get("madhhab") or madhhab
+                cur_book_id = q_filters.get("book_id")
+
+                try:
+                    if hasattr(embedder, "aembed_query"):
+                        emb_res = await embedder.aembed_query(q)
+                    else:
+                        emb_res = await asyncio.to_thread(embedder.embed_query, q)
+                    dense_vec = emb_res.dense
+                except Exception as ee:
+                    logger.warning(f"[Orchestrator-Turath] Embedding error: {ee}. Using zero-vector.")
+                    dense_vec = [0.0] * turath_config.dense_vector_size
+
+                live_parents, children, logs = await fanout_retriever.retrieve(
+                    query=q,
+                    dense_query=dense_vec,
+                    domain=domain,
+                    madhhab=cur_madhhab,
+                    author=cur_author,
+                    book_title=cur_book,
+                    book_id=cur_book_id,
+                    parent_top_k=top_k
+                )
+
+                for lp in live_parents:
+                    p_id = str(lp.parent_id)
+                    if p_id in seen_parent_ids:
+                        continue
+                    seen_parent_ids.add(p_id)
+
+                    all_parents.append(
+                        RetrievedParent(
+                            parent_id=p_id,
+                            content=lp.content,
+                            original_content=lp.content,
+                            metadata={
+                                "book_title": lp.book_title,
+                                "author": lp.author,
+                                "chapter_title": lp.chapter_title,
+                                "hierarchy": lp.hierarchy,
+                                "start_page": lp.start_page,
+                                "end_page": lp.end_page,
+                                "source_url": lp.source_url,
+                                "domain": lp.domain or domain,
+                                "madhhab": lp.madhhab or madhhab,
+                                "book_id": lp.book_id,
+                                "engine": "turath_stateless"
+                            },
+                            best_child_score=float(lp.best_child_score),
+                            triggered_by=lp.triggered_by_chunk_ids
+                        )
+                    )
+
+            return all_parents
+        except Exception as e:
+            logger.error(f"[Orchestrator] Turath retrieval error: {e}", exc_info=True)
+            raise
+
     async def generate_chat_response(
-        self, query: str, domain: str, session_id: Optional[int] = None, response_mode: str = "student"
+        self, query: str, domain: str, session_id: Optional[Union[int, str]] = None, response_mode: str = "student", preferred_engine: Optional[str] = None
     ) -> dict:
         logger.info(f"\n{'=' * 70}")
         logger.info(f"{ORCH_TAG} NEW CHAT REQUEST")
@@ -153,72 +248,79 @@ class PipelineOrchestrator:
 
             logger.info("-" * 70)
 
-            # Step 2: Query Preprocessing (Extraction & Classical MSA Rewriting via Mistral)
-            logger.info(f"{ORCH_TAG} [STEP 2] QUERY REWRITING & METADATA EXTRACTION (Mistral)")
-            prep_start_time = time.time()
-            logger.info(f"      {PREP_TAG} Analyzing user query: '{query}'")
-            
-            preprocessing_result = await self.preprocessor.process_query(
-                user_input=query, chat_history=chat_history, domain=domain
-            )
+            # Check if explicit filters (book/author/madhhab) were detected by LLM 1 (ZadIntentClassifier)
+            has_explicit_filters = getattr(classification, "has_filters", False)
 
-            prep_time = time.time() - prep_start_time
-            logger.info(f"      {PREP_TAG} Total distinct questions detected: {preprocessing_result.total_questions}")
-            for i, q in enumerate(preprocessing_result.questions, 1):
-                logger.info(f"      {PREP_TAG} Q{i} -> '{q.search_query}'")
-                logger.info(f"      {PREP_TAG}      -> Safe: {q.is_safe} | Ambiguous: {q.is_ambiguous}")
-                
-            logger.info(f"      {TIMER_TAG} Query Classification Phase took {prep_time:.2f}s")
-            logger.info("-" * 70)
-
-            # Step 3: Guardrails
-            logger.info(f"{ORCH_TAG} [STEP 3] GUARDRAILS & ROUTING")
-            unsafe_questions = [q for q in preprocessing_result.questions if not q.is_safe]
-            if unsafe_questions:
-                logger.warning(f"      [Guardrail] Rejected query: flagged as unsafe or out-of-domain.")
-                
-                # Fetch dynamic rejection message, fallback to default if missing
-                dynamic_rejection = getattr(unsafe_questions[0], 'rejection_message', None)
-                
-                apology_msg = dynamic_rejection or (
-                    "أعتذر، أنا زاد، مساعد متخصص في العلوم الشرعية والعلوم المرتبطة بها، ولذلك لا أستطيع الإجابة عن الأسئلة الخارجة عن نطاق تخصصي.\n\n"
-                    "يمكنني مساعدتك في المجالات التالية:\n\n"
-                    "• الفقه\n"
-                    "• العقيدة\n"
-                    "• السيرة النبوية\n"
-                    "• الحديث وعلومه\n"
-                    "• التفسير\n"
-                    "• علوم القرآن\n"
-                    "• علوم اللغة العربية\n"
-                    "• التاريخ الإسلامي\n\n"
-                    "إذا كان لديك سؤال في أحد هذه المجالات، فسأسعى إلى تقديم إجابة دقيقة مستنداً إلي أمهات الكتب."
-                )
-                
-                if session_id:
-                    await memory_service.add_interaction(session_id, query, apology_msg)
-                
-                return {"answer": apology_msg, "citations": {}, "domain": domain, "response_mode": response_mode}
-
-            ambiguous_questions = [q for q in preprocessing_result.questions if q.is_ambiguous]
-            if ambiguous_questions:
-                logger.warning(f"      [Guardrail] Rejected query: flagged as ambiguous.")
-                clarification_msg = ambiguous_questions[0].clarification_message or "عذراً، سؤالك غير واضح. هل يمكنك تحديد ما تقصده بدقة؟"
-                
-                if session_id:
-                    await memory_service.add_interaction(session_id, query, clarification_msg)
-                
-                return {"answer": clarification_msg, "citations": {}, "domain": domain, "response_mode": response_mode}
-            
-            logger.info(f"      [Guardrail] Passed. Query is safe and clear.")
-            logger.info("-" * 70)
-
-            # Step 3.5: Meta & Greetings Bypass
-            is_meta_query = any(getattr(q, "is_meta", False) for q in preprocessing_result.questions)
-            if is_meta_query:
-                logger.info(f"{ORCH_TAG} [STEP 3.5] META/GREETING DETECTED. SKIPPING RETRIEVAL.")
-                search_queries = []
-                parents = []
+            if not has_explicit_filters:
+                # Fast Path: No book/author filters requested. Bypass LLM 2 to save ~3.5s and LLM tokens!
+                logger.info(f"{ORCH_TAG} [STEP 2] FAST PATH ⚡: No explicit filters requested (has_filters=False).")
+                rewritten_sq = classification.search_query if classification.search_query else query
+                logger.info(f"      {PREP_TAG} Classical Search Query: '{rewritten_sq}'")
+                logger.info(f"      {PREP_TAG} Bypassed LLM 2 preprocessing (~3.5s saved).")
+                search_queries = [rewritten_sq]
+                multi_filters = [{}]
+                global_madhhab = getattr(classification, "raw_madhhab_mention", None)
+                logger.info("-" * 70)
             else:
+                # Step 2: Query Preprocessing (Extraction & Canonical Filtering via Gemini)
+                logger.info(f"{ORCH_TAG} [STEP 2] QUERY REWRITING & METADATA EXTRACTION (Gemini)")
+                prep_start_time = time.time()
+                logger.info(f"      {PREP_TAG} Explicit filters detected. Analyzing user query with Catalog Schema: '{query}'")
+                
+                preprocessing_result = await self.preprocessor.process_query(
+                    user_input=query, chat_history=chat_history, domain=domain
+                )
+
+                prep_time = time.time() - prep_start_time
+                logger.info(f"      {PREP_TAG} Total distinct questions detected: {preprocessing_result.total_questions}")
+                for i, q in enumerate(preprocessing_result.questions, 1):
+                    logger.info(f"      {PREP_TAG} Q{i} -> '{q.search_query}'")
+                    logger.info(f"      {PREP_TAG}      -> Safe: {q.is_safe} | Ambiguous: {q.is_ambiguous}")
+                    
+                logger.info(f"      {TIMER_TAG} Query Classification Phase took {prep_time:.2f}s")
+                logger.info("-" * 70)
+
+                # Step 3: Guardrails
+                logger.info(f"{ORCH_TAG} [STEP 3] GUARDRAILS & ROUTING")
+                unsafe_questions = [q for q in preprocessing_result.questions if not q.is_safe]
+                if unsafe_questions:
+                    logger.warning(f"      [Guardrail] Rejected query: flagged as unsafe or out-of-domain.")
+                    
+                    # Fetch dynamic rejection message, fallback to default if missing
+                    dynamic_rejection = getattr(unsafe_questions[0], 'rejection_message', None)
+                    
+                    apology_msg = dynamic_rejection or (
+                        "أعتذر، أنا زاد، مساعد متخصص في العلوم الشرعية والعلوم المرتبطة بها، ولذلك لا أستطيع الإجابة عن الأسئلة الخارجة عن نطاق تخصصي.\n\n"
+                        "يمكنني مساعدتك في المجالات التالية:\n\n"
+                        "• الفقه\n"
+                        "• العقيدة\n"
+                        "• السيرة النبوية\n"
+                        "• الحديث وعلومه\n"
+                        "• التفسير\n"
+                        "• علوم القرآن\n"
+                        "• علوم اللغة العربية\n"
+                        "• التاريخ الإسلامي\n\n"
+                        "إذا كان لديك سؤال في أحد هذه المجالات، فسأسعى إلى تقديم إجابة دقيقة مستنداً إلي أمهات الكتب."
+                    )
+                    
+                    if session_id:
+                        await memory_service.add_interaction(session_id, query, apology_msg)
+                    
+                    return {"answer": apology_msg, "citations": {}, "domain": domain, "response_mode": response_mode}
+
+                ambiguous_questions = [q for q in preprocessing_result.questions if q.is_ambiguous]
+                if ambiguous_questions:
+                    logger.warning(f"      [Guardrail] Rejected query: flagged as ambiguous.")
+                    clarification_msg = ambiguous_questions[0].clarification_message or "عذراً، سؤالك غير واضح. هل يمكنك تحديد ما تقصده بدقة؟"
+                    
+                    if session_id:
+                        await memory_service.add_interaction(session_id, query, clarification_msg)
+                    
+                    return {"answer": clarification_msg, "citations": {}, "domain": domain, "response_mode": response_mode}
+                
+                logger.info(f"      [Guardrail] Passed. Query is safe and clear.")
+                logger.info("-" * 70)
+
                 # Step 4: Dynamic Filtering
                 logger.info(f"{ORCH_TAG} [STEP 4] DYNAMIC SEARCH FILTERING")
                 
@@ -253,17 +355,55 @@ class PipelineOrchestrator:
 
                 logger.info("-" * 70)
 
-                # Step 5: Retrieval
-                logger.info(f"{ORCH_TAG} [STEP 5] HYBRID RAG RETRIEVAL")
+                # Step 5: Retrieval (Dynamic routing based on runtime engine mode)
+                active_mode = (preferred_engine or engine_manager.get_mode()).lower().strip()
+                engine_used = active_mode
                 retrieval_start_time = time.time()
 
-                parents = await self.retrieval_service.retrieve_multi(
-                    queries=search_queries, 
-                    domain=domain, 
-                    madhhab=global_madhhab,
-                    custom_filters=None,
-                    multi_filters=multi_filters
-                )
+                if active_mode == "turath":
+                    logger.info(f"{ORCH_TAG} [STEP 5] ⚡ TURATH STATELESS RETRIEVAL (0% Mongo)")
+                    parents = await self._retrieve_via_turath(
+                        queries=search_queries, domain=domain, madhhab=global_madhhab, multi_filters=multi_filters
+                    )
+                    engine_used = "turath"
+                elif active_mode == "mongo":
+                    logger.info(f"{ORCH_TAG} [STEP 5] 🍃 MONGO HYBRID RETRIEVAL")
+                    parents = await self.retrieval_service.retrieve_multi(
+                        queries=search_queries, 
+                        domain=domain, 
+                        madhhab=global_madhhab,
+                        custom_filters=None,
+                        multi_filters=multi_filters
+                    )
+                    engine_used = "mongo"
+                else:  # "auto" -> Turath primary, Mongo automatic fallback
+                    logger.info(f"{ORCH_TAG} [STEP 5] 🛡️ AUTO-ROUTER RETRIEVAL (Primary: Turath, Fallback: Mongo)")
+                    try:
+                        parents = await self._retrieve_via_turath(
+                            queries=search_queries, domain=domain, madhhab=global_madhhab, multi_filters=multi_filters
+                        )
+                        if not parents:
+                            logger.warning(f"{ORCH_TAG} [Auto-Router] Turath returned 0 results. Triggering automatic Fallback to Mongo!")
+                            parents = await self.retrieval_service.retrieve_multi(
+                                queries=search_queries, 
+                                domain=domain, 
+                                madhhab=global_madhhab,
+                                custom_filters=None,
+                                multi_filters=multi_filters
+                            )
+                            engine_used = "mongo (fallback)"
+                        else:
+                            engine_used = "turath"
+                    except Exception as err:
+                        logger.warning(f"{ORCH_TAG} [Auto-Router] Turath error ({err}). Triggering automatic Fallback to Mongo!")
+                        parents = await self.retrieval_service.retrieve_multi(
+                            queries=search_queries, 
+                            domain=domain, 
+                            madhhab=global_madhhab,
+                            custom_filters=None,
+                            multi_filters=multi_filters
+                        )
+                        engine_used = "mongo (fallback)"
 
                 logger.info(f"      {TIMER_TAG} Total Retrieval Pipeline took {time.time() - retrieval_start_time:.2f}s")
                 logger.info(f"      {RET_TAG} Found {len(parents) if parents else 0} parent context chunks.")
@@ -294,7 +434,7 @@ class PipelineOrchestrator:
                     if session_id:
                         await memory_service.add_interaction(session_id, query, apology_msg)
                     
-                    return {"answer": apology_msg, "citations": {}, "domain": domain, "response_mode": response_mode}
+                    return {"answer": apology_msg, "citations": {}, "domain": domain, "response_mode": response_mode, "context": []}
 
                 logger.info("-" * 70)
             
@@ -325,17 +465,38 @@ class PipelineOrchestrator:
             logger.info(f"{ORCH_TAG} [TOTAL TIME] Pipeline completed successfully in {time.time() - global_start_time:.2f}s at [{end_time}]")
             logger.info("=" * 70 + "\n")
             
+            if isinstance(response_data, dict):
+                response_data["engine_used"] = engine_used
+                # Expose all context chunks that fed into the model
+                response_data["context"] = [
+                    {
+                        "parent_id": getattr(p, "parent_id", ""),
+                        "book_title": (getattr(p, "metadata", None) or {}).get("book_title", "غير محدد"),
+                        "author": (getattr(p, "metadata", None) or {}).get("author", "غير محدد"),
+                        "chapter_title": (getattr(p, "metadata", None) or {}).get("chapter_title", ""),
+                        "hierarchy": (getattr(p, "metadata", None) or {}).get("hierarchy", []),
+                        "start_page": (getattr(p, "metadata", None) or {}).get("start_page", 1),
+                        "end_page": (getattr(p, "metadata", None) or {}).get("end_page", 1),
+                        "source_url": (getattr(p, "metadata", None) or {}).get("source_url", ""),
+                        "score": round(float(getattr(p, "best_child_score", 0.0)), 4),
+                        "engine": (getattr(p, "metadata", None) or {}).get("engine", engine_used),
+                        "content": getattr(p, "content", "")
+                    }
+                    for p in (parents or [])
+                ]
             return response_data
 
+        except UserApiKeyError:
+            raise
         except Exception as e:
-            logger.error(f"[Orchestrator] Unexpected error during pipeline execution: {e}", exc_info=True)
+            logger.error(f"[Orchestrator] Unexpected error during pipeline execution: {redact_api_keys(e)}", exc_info=True)
             return {
                 "answer": "حدث خطأ غير متوقع في معالجة طلبك.",
                 "citations": {}
             }
 
     async def retrieve_chunks_for_voice(
-        self, query: str, domain: str, session_id: int = None
+        self, query: str, domain: str, session_id: Optional[Union[int, str]] = None, preferred_engine: Optional[str] = None
     ) -> dict:
         """
         Voice-optimized retrieval: runs Steps 1 & 2 only (no local LLM generation).
@@ -373,91 +534,113 @@ class PipelineOrchestrator:
             if classification.domain:
                 domain = classification.domain
 
-            # ── Step 1: Preprocessing ─────────────────────────────────────
-            logger.info("[Voice-Orchestrator] Step 1: Query Preprocessing (Mistral)")
-            prep_start = time.time()
-            preprocessing_result = await self.preprocessor.process_query(
-                user_input=query, chat_history=chat_history, domain=domain
-            )
-            logger.info(f"[Timer] Preprocessing took {time.time() - prep_start:.2f}s")
-            # ── Guardrail: Unsafe ───────────────────────────────────────────
-            unsafe = [q for q in preprocessing_result.questions if not q.is_safe]
-            if unsafe:
-                logger.warning("[Guardrail] Rejected voice query: flagged as unsafe.")
-                dynamic_rejection = getattr(unsafe[0], 'rejection_message', None)
-                apology = dynamic_rejection or (
-                    "أعتذر، أنا زاد، مساعد متخصص في العلوم الشرعية والعلوم المرتبطة بها، "
-                    "ولذلك لا أستطيع الإجابة عن الأسئلة الخارجة عن نطاق تخصصي."
+            # ── Step 1: Preprocessing & Fast Path Check ───────────────────
+            has_explicit_filters = getattr(classification, "has_filters", False)
+            if not has_explicit_filters:
+                logger.info("[Voice-Orchestrator] FAST PATH ⚡: No explicit filters requested (has_filters=False). Bypassed LLM 2.")
+                search_queries = [classification.search_query or query]
+                madhhab_filter = getattr(classification, "raw_madhhab_mention", None)
+                source_book_filter = None
+                author_filter = None
+                custom_filters = {}
+            else:
+                logger.info("[Voice-Orchestrator] Step 1: Query Preprocessing with Filters (Gemini)")
+                prep_start = time.time()
+                preprocessing_result = await self.preprocessor.process_query(
+                    user_input=query, chat_history=chat_history, domain=domain
                 )
-                return {"guardrail": "unsafe", "message": apology, "chunks": []}
-            # ── Guardrail: Ambiguous ────────────────────────────────────────
-            ambiguous = [q for q in preprocessing_result.questions if q.is_ambiguous]
-            if ambiguous:
-                logger.warning("[Guardrail] Rejected voice query: ambiguous.")
-                clarification = (
-                    ambiguous[0].clarification_message
-                    or "عذراً، سؤالك غير واضح. هل يمكنك تحديد ما تقصده بدقة؟"
+                logger.info(f"[Timer] Preprocessing took {time.time() - prep_start:.2f}s")
+                # ── Guardrail: Unsafe ───────────────────────────────────────────
+                unsafe = [q for q in preprocessing_result.questions if not q.is_safe]
+                if unsafe:
+                    logger.warning("[Guardrail] Rejected voice query: flagged as unsafe.")
+                    dynamic_rejection = getattr(unsafe[0], 'rejection_message', None)
+                    apology = dynamic_rejection or (
+                        "أعتذر، أنا زاد، مساعد متخصص في العلوم الشرعية والعلوم المرتبطة بها، "
+                        "ولذلك لا أستطيع الإجابة عن الأسئلة الخارجة عن نطاق تخصصي."
+                    )
+                    return {"guardrail": "unsafe", "message": apology, "chunks": []}
+                # ── Guardrail: Ambiguous ────────────────────────────────────────
+                ambiguous = [q for q in preprocessing_result.questions if q.is_ambiguous]
+                if ambiguous:
+                    logger.warning("[Guardrail] Rejected voice query: ambiguous.")
+                    clarification = (
+                        ambiguous[0].clarification_message
+                        or "عذراً، سؤالك غير واضح. هل يمكنك تحديد ما تقصده بدقة؟"
+                    )
+                    return {"guardrail": "ambiguous", "message": clarification, "chunks": []}
+                logger.info("-" * 50)
+
+                search_queries = [
+                    q.search_query for q in preprocessing_result.questions if q.search_query
+                ] or [query]
+                madhhab_filter = next(
+                    (
+                        q.metadata.madhhab
+                        for q in preprocessing_result.questions
+                        if q.metadata and q.metadata.madhhab
+                    ),
+                    None,
                 )
-                return {"guardrail": "ambiguous", "message": clarification, "chunks": []}
-            logger.info("-" * 50)
-            
-            # ── Meta / Greeting Bypass ──────────────────────────────────────
-            is_meta_query = any(getattr(q, "is_meta", False) for q in preprocessing_result.questions)
-            if is_meta_query:
-                logger.info("[Voice-Orchestrator] Meta/Greeting detected. Returning empty chunks to allow LLM to respond directly.")
-                return {
-                    "guardrail": "ok",
-                    "search_queries": [],
-                    "chunks": [],
-                }
+                source_book_filter = next(
+                    (
+                        q.metadata.source_book
+                        for q in preprocessing_result.questions
+                        if q.metadata and q.metadata.source_book
+                    ),
+                    None,
+                )
+                author_filter = next(
+                    (
+                        q.metadata.author
+                        for q in preprocessing_result.questions
+                        if q.metadata and q.metadata.author
+                    ),
+                    None,
+                )
+                custom_filters = {}
+                if author_filter:
+                    custom_filters["metadata.author"] = author_filter
+                if source_book_filter:
+                    logger.info(f"[Voice-Retrieval] Applying strict filter: book_title='{source_book_filter}'")
+                    custom_filters["metadata.book_title"] = source_book_filter
 
-            # ── Step 2: Retrieval ───────────────────────────────────────────
-            logger.info("[Voice-Orchestrator] Step 2: Starting retrieval")
-            retrieval_start = time.time()
-            search_queries = [
-                q.search_query for q in preprocessing_result.questions if q.search_query
-            ] or [query]
-            madhhab_filter = next(
-                (
-                    q.metadata.madhhab
-                    for q in preprocessing_result.questions
-                    if q.metadata and q.metadata.madhhab
-                ),
-                None,
-            )
-            
-            source_book_filter = next(
-                (
-                    q.metadata.source_book
-                    for q in preprocessing_result.questions
-                    if q.metadata and q.metadata.source_book
-                ),
-                None,
-            )
-            
-            author_filter = next(
-                (
-                    q.metadata.author
-                    for q in preprocessing_result.questions
-                    if q.metadata and q.metadata.author
-                ),
-                None,
-            )
-            
-            custom_filters = {}
-            if author_filter:
-                custom_filters["metadata.author"] = author_filter
-                
-            if source_book_filter:
-                logger.info(f"[Voice-Retrieval] Applying strict filter: book_title='{source_book_filter}'")
-                custom_filters["metadata.book_title"] = source_book_filter
-
-            parents = await self.retrieval_service.retrieve_multi(
-                queries=search_queries, 
-                domain=domain, 
-                madhhab=madhhab_filter,
-                custom_filters=custom_filters if custom_filters else None
-            )
+            active_mode = (preferred_engine or engine_manager.get_mode()).lower().strip()
+            if active_mode == "turath":
+                logger.info("[Voice-Retrieval] ⚡ Using Turath Stateless Engine")
+                parents = await self._retrieve_via_turath(
+                    queries=search_queries, domain=domain, madhhab=madhhab_filter, author=author_filter, source_book=source_book_filter
+                )
+            elif active_mode == "mongo":
+                logger.info("[Voice-Retrieval] 🍃 Using Mongo Hybrid Engine")
+                parents = await self.retrieval_service.retrieve_multi(
+                    queries=search_queries, 
+                    domain=domain, 
+                    madhhab=madhhab_filter,
+                    custom_filters=custom_filters if custom_filters else None
+                )
+            else:  # "auto"
+                logger.info("[Voice-Retrieval] 🛡️ Using Auto-Router (Turath primary, Mongo fallback)")
+                try:
+                    parents = await self._retrieve_via_turath(
+                        queries=search_queries, domain=domain, madhhab=madhhab_filter, author=author_filter, source_book=source_book_filter
+                    )
+                    if not parents:
+                        logger.warning("[Voice-Retrieval] Turath returned 0 chunks. Fallback to Mongo!")
+                        parents = await self.retrieval_service.retrieve_multi(
+                            queries=search_queries, 
+                            domain=domain, 
+                            madhhab=madhhab_filter,
+                            custom_filters=custom_filters if custom_filters else None
+                        )
+                except Exception as ve:
+                    logger.warning(f"[Voice-Retrieval] Turath error ({ve}). Fallback to Mongo!")
+                    parents = await self.retrieval_service.retrieve_multi(
+                        queries=search_queries, 
+                        domain=domain, 
+                        madhhab=madhhab_filter,
+                        custom_filters=custom_filters if custom_filters else None
+                    )
             logger.info(f"[Timer] Retrieval took {time.time() - retrieval_start:.2f}s")
             logger.info(f"[Retrieval] Found {len(parents) if parents else 0} parent chunks.")
 
@@ -507,8 +690,10 @@ class PipelineOrchestrator:
                 "search_queries": search_queries,
                 "chunks": serialized_chunks,
             }
+        except UserApiKeyError:
+            raise
         except Exception as e:
-            logger.error(f"[Voice-Orchestrator] Error during voice retrieval: {e}", exc_info=True)
+            logger.error(f"[Voice-Orchestrator] Error during voice retrieval: {redact_api_keys(e)}", exc_info=True)
             return {
                 "guardrail": "error",
                 "message": "حدث خطأ في استرجاع المعلومات.",

@@ -35,25 +35,35 @@ class RerankerService:
         self._lock = threading.Lock()
 
         if self.enabled:
-            try:
-                from FlagEmbedding import FlagReranker
-                logger.info(f"Loading local Reranker model: {self.model_name}...")
-                start_t = time.time()
-                # Initialize reranker with use_fp16=False for CPU speed
-                self.reranker = FlagReranker(self.model_name, use_fp16=False)
-                logger.info(f"Reranker loaded successfully in {time.time() - start_t:.2f} seconds.")
-            except ImportError:
-                logger.error("FlagEmbedding is not installed! Reranker disabled.")
-                self.enabled = False
-            except Exception as e:
-                logger.error(f"Failed to load Reranker {self.model_name}: {e}")
-                self.enabled = False
+            self._ensure_model_loaded()
         else:
             logger.info("Reranker is disabled in settings.")
 
+    def _ensure_model_loaded(self) -> bool:
+        if self.reranker is not None:
+            return True
+        try:
+            from FlagEmbedding import FlagReranker
+            logger.info(f"Loading local Reranker model: {self.model_name}...")
+            start_t = time.time()
+            self.reranker = FlagReranker(self.model_name, use_fp16=False)
+            logger.info(f"Reranker loaded successfully in {time.time() - start_t:.2f} seconds.")
+            return True
+        except ImportError:
+            logger.error("FlagEmbedding is not installed! Reranker disabled.")
+            self.enabled = False
+            return False
+        except Exception as e:
+            logger.error(f"Failed to load Reranker {self.model_name}: {e}")
+            self.enabled = False
+            return False
+
     def rerank(self, query: str, chunks: List[Any], score_threshold: float = None) -> List[Any]:
         """Synchronous reranking"""
-        if not self.enabled or not self.reranker or not chunks:
+        if not self.enabled:
+            return chunks[:self.top_k]
+
+        if not self._ensure_model_loaded() or not chunks:
             return chunks[:self.top_k]
 
         with self._lock:

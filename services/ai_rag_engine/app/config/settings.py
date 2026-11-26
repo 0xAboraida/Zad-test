@@ -21,7 +21,7 @@ from pydantic_settings import BaseSettings
 from pydantic import Field
 from dotenv import load_dotenv
 
-# Explicitly load the .env from services/ai_rag_engine to avoid loading the UTF-16 one in ML Codes
+# Explicitly load the .env from services/ai_rag_engine or project root
 current_dir = Path(__file__).resolve().parent
 project_root = None
 for parent in [current_dir] + list(current_dir.parents):
@@ -29,21 +29,23 @@ for parent in [current_dir] + list(current_dir.parents):
         project_root = parent
         break
 if project_root is None:
-    project_root = Path("/app")
+    project_root = Path("/code") if Path("/code").exists() else Path("/app")
 
-zad_ai_env = Path(r"E:\AI\AI-Code\ML Codes\Graduation Project Zad\Zad-AI\services\ai_rag_engine\.env")
+env_candidates = [
+    project_root / "services" / "ai_rag_engine" / ".env",
+    project_root / ".env",
+    current_dir.parent / ".env",
+    current_dir / ".env",
+]
 
-if project_root:
-    env_path = project_root / "services" / "ai_rag_engine" / ".env"
-    if env_path.exists():
-        load_dotenv(dotenv_path=env_path, override=True)
-    elif zad_ai_env.exists():
-        load_dotenv(dotenv_path=zad_ai_env, override=True)
-    else:
-        load_dotenv()
-elif zad_ai_env.exists():
-    load_dotenv(dotenv_path=zad_ai_env, override=True)
-else:
+env_loaded = False
+for cand in env_candidates:
+    if cand and cand.exists():
+        load_dotenv(dotenv_path=cand, override=True)
+        env_loaded = True
+        break
+
+if not env_loaded:
     load_dotenv()
 
 
@@ -100,13 +102,6 @@ class Settings(BaseSettings):
 
     # Cluster 12: Hadith 3
     MONGO_URI_HADITH_CLUSTER12: str = os.getenv("MONGO_URI_HADITH_CLUSTER12", "")
-
-    # ── Storage Backend (Dual-Path Architecture) ──────────────────────────────
-    # Options: "mongo" (Production default - 12 clusters) or "hf_data" (V2 HuggingFace Data / SQLite)
-    RAG_STORAGE_BACKEND: str = os.getenv("RAG_STORAGE_BACKEND", "mongo").lower()
-    HF_DATASET_REPO: str = os.getenv("HF_DATASET_REPO", "Abourida/zad-turath-parents")
-    HF_TOKEN: str = os.getenv("HF_TOKEN", "")
-    SQLITE_DB_PATH: str = os.getenv("SQLITE_DB_PATH", "")
 
     # ── LLM ──────────────────────────────────────────────────────────────────
     PRIMARY_PROVIDER: str = os.getenv("PRIMARY_PROVIDER", "gemini").lower()

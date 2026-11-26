@@ -1,0 +1,324 @@
+"""
+admin_engine.py
+---------------
+API endpoints for managing, toggling, testing, and comparing RAG engines:
+1. GET  /api/v1/admin/engine/status   -> Current active mode, cluster health, and stats.
+2. POST /api/v1/admin/engine/mode     -> Set active mode ('auto', 'turath', 'mongo').
+3. POST /api/v1/admin/engine/test     -> Test a query on a specific engine.
+4. POST /api/v1/admin/engine/compare  -> Run query concurrently on BOTH engines via asyncio.gather and compare results!
+"""
+
+import time
+import asyncio
+import logging
+from typing import Optional, Dict, Any, List
+from pydantic import BaseModel, Field
+from fastapi import APIRouter, HTTPException, BackgroundTasks
+
+from services.ai_rag_engine.app.config.engine_runtime import engine_manager
+from services.ai_rag_engine.app.turath_rag.storage.cluster_registry import TurathClusterRegistry
+from services.ai_rag_engine.app.pipeline.retrieval.retrieval_service import retrieval_service
+
+logger = logging.getLogger(__name__)
+
+router = APIRouter(prefix="/v1/admin/engine", tags=["Admin Engine Control"])
+
+
+class SetModeRequest(BaseModel):
+    mode: str = Field(..., description="Engine mode: 'auto', 'turath', or 'mongo'")
+
+
+class TestQueryRequest(BaseModel):
+    query: str
+    domain: Optional[str] = "فقه"
+    engine: Optional[str] = Field("turath", description="'turath' or 'mongo'")
+    response_mode: Optional[str] = "student"
+
+
+class CompareQueryRequest(BaseModel):
+    query: str
+    domain: Optional[str] = "فقه"
+    response_mode: Optional[str] = "student"
+
+
+class SetRerankerRequest(BaseModel):
+    enabled: bool
+
+
+@router.get("/status")
+async def get_engine_status():
+    """Returns the runtime engine mode and health metrics for both Mongo and Turath."""
+    status_info = engine_manager.get_status()
+
+    # Turath Clusters stats
+    cluster_reg = TurathClusterRegistry()
+    turath_info = cluster_reg.get_all_clusters_info()
+    turath_points = sum(c.get("points_count", 0) for c in turath_info)
+    turath_healthy = all(c.get("is_healthy", False) for c in turath_info) if turath_info else False
+
+    # Mongo stats
+    from services.ai_rag_engine.app.pipeline.retrieval.parent_child import mongo_pool
+    mongo_active_clients = len(getattr(mongo_pool, '_pool', {}))
+    mongo_warmed = mongo_active_clients > 0
+
+    return {
+        "status": "success",
+        "engine_mode": status_info["active_mode"],
+        "use_reranker": status_info.get("use_reranker", False),
+        "description": status_info["description"],
+        "valid_modes": status_info["valid_modes"],
+        "turath": {
+            "healthy": turath_healthy,
+            "clusters_count": len(turath_info),
+            "total_points": turath_points,
+            "clusters": turath_info
+        },
+        "mongo": {
+            "is_active_in_current_mode": status_info["is_mongo_active"],
+            "warmed_up": mongo_warmed,
+            "active_clients": mongo_active_clients
+        }
+    }
+
+
+@router.post("/mode")
+async def set_engine_mode(req: SetModeRequest, bg_tasks: BackgroundTasks):
+    """Switches the active RAG engine ('auto', 'turath', 'mongo')."""
+    try:
+        res = engine_manager.set_mode(req.mode)
+
+        # If switching to mongo or auto, warm up MongoDB in the background if not already warmed up
+        if req.mode.lower() in ["mongo", "auto"]:
+            from services.ai_rag_engine.app.pipeline.retrieval.parent_child import mongo_pool
+            if len(getattr(mongo_pool, '_pool', {})) == 0:
+                bg_tasks.add_task(retrieval_service.warm_up_all)
+
+        return res
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+    except Exception as e:
+        logger.error(f"[AdminEngine] Error changing mode: {e}")
+        raise HTTPException(status_code=500, detail=f"Failed to change engine mode: {e}")
+
+
+@router.post("/reranker")
+async def set_reranker_status(req: SetRerankerRequest):
+    """Enables or disables the Cross-Encoder Reranker across all engines."""
+    try:
+        return engine_manager.set_use_reranker(req.enabled)
+    except Exception as e:
+        logger.error(f"[AdminEngine] Error toggling reranker: {e}")
+        raise HTTPException(status_code=500, detail=f"Failed to toggle reranker: {e}")
+
+
+@router.post("/test")
+async def test_single_engine(req: TestQueryRequest):
+    """Executes a query against a specific engine and returns the response with timing and details."""
+    from services.ai_rag_engine.app.pipeline.orchestrator import orchestrator
+
+    target_engine = req.engine.lower().strip()
+    if target_engine not in ["turath", "mongo"]:
+        raise HTTPException(status_code=400, detail="engine must be either 'turath' or 'mongo'")
+
+    t0 = time.time()
+    try:
+        response_data = await orchestrator.generate_chat_response(
+            query=req.query,
+            domain=req.domain or "فقه",
+            session_id=None,
+            response_mode=req.response_mode or "student",
+            preferred_engine=target_engine
+        )
+        latency_ms = round((time.time() - t0) * 1000, 1)
+
+        return {
+            "status": "success",
+            "engine": target_engine,
+            "latency_ms": latency_ms,
+            "query": req.query,
+            "domain": req.domain,
+            "answer": response_data.get("answer", ""),
+            "citations": response_data.get("citations", {}),
+            "engine_used": response_data.get("engine_used", target_engine),
+            "context": response_data.get("context", [])
+        }
+    except Exception as e:
+        latency_ms = round((time.time() - t0) * 1000, 1)
+        logger.error(f"[AdminEngine] Test query error on {target_engine}: {e}", exc_info=True)
+        return {
+            "status": "error",
+            "engine": target_engine,
+            "latency_ms": latency_ms,
+            "error": str(e)
+        }
+
+
+@router.post("/compare")
+async def compare_both_engines(req: CompareQueryRequest):
+    """
+    Executes the query concurrently on BOTH engines (Turath and Mongo) using asyncio.gather.
+    Returns side-by-side results, latencies, citations, and performance comparison.
+    """
+    from services.ai_rag_engine.app.pipeline.orchestrator import orchestrator
+
+    domain = req.domain or "فقه"
+    response_mode = req.response_mode or "student"
+
+    t_global_start = time.time()
+
+    async def run_turath():
+        t0 = time.time()
+        try:
+            res = await orchestrator.generate_chat_response(
+                query=req.query,
+                domain=domain,
+                session_id=None,
+                response_mode=response_mode,
+                preferred_engine="turath"
+            )
+            return {
+                "status": "success",
+                "engine": "turath",
+                "latency_ms": round((time.time() - t0) * 1000, 1),
+                "answer": res.get("answer", ""),
+                "citations": res.get("citations", {}),
+                "engine_used": res.get("engine_used", "turath"),
+                "context": res.get("context", [])
+            }
+        except Exception as e:
+            return {
+                "status": "error",
+                "engine": "turath",
+                "latency_ms": round((time.time() - t0) * 1000, 1),
+                "error": str(e)
+            }
+
+    async def run_mongo():
+        t0 = time.time()
+        try:
+            res = await orchestrator.generate_chat_response(
+                query=req.query,
+                domain=domain,
+                session_id=None,
+                response_mode=response_mode,
+                preferred_engine="mongo"
+            )
+            return {
+                "status": "success",
+                "engine": "mongo",
+                "latency_ms": round((time.time() - t0) * 1000, 1),
+                "answer": res.get("answer", ""),
+                "citations": res.get("citations", {}),
+                "engine_used": res.get("engine_used", "mongo"),
+                "context": res.get("context", [])
+            }
+        except Exception as e:
+            return {
+                "status": "error",
+                "engine": "mongo",
+                "latency_ms": round((time.time() - t0) * 1000, 1),
+                "error": str(e)
+            }
+
+    # Run concurrently via asyncio.gather!
+    turath_res, mongo_res = await asyncio.gather(
+        run_turath(),
+        run_mongo(),
+        return_exceptions=False
+    )
+
+    total_latency_ms = round((time.time() - t_global_start) * 1000, 1)
+
+    # Calculate winner and performance delta
+    turath_lat = turath_res.get("latency_ms", 999999)
+    mongo_lat = mongo_res.get("latency_ms", 999999)
+
+    winner = "tie"
+    speedup_pct = 0.0
+    if turath_res.get("status") == "success" and mongo_res.get("status") == "success":
+        if turath_lat < mongo_lat:
+            winner = "turath"
+            speedup_pct = round(((mongo_lat - turath_lat) / max(mongo_lat, 1)) * 100, 1)
+        elif mongo_lat < turath_lat:
+            winner = "mongo"
+            speedup_pct = round(((turath_lat - mongo_lat) / max(turath_lat, 1)) * 100, 1)
+
+    return {
+        "query": req.query,
+        "domain": domain,
+        "total_wall_time_ms": total_latency_ms,
+        "winner_speed": winner,
+        "speedup_percentage": speedup_pct,
+        "turath": turath_res,
+        "mongo": mongo_res
+    }
+
+
+# ==============================================================================
+# TURATH CATALOG MANAGEMENT ENDPOINTS
+# ==============================================================================
+
+class AddCatalogBookRequest(BaseModel):
+    title: str
+    author: Optional[str] = "مؤلف معتمد"
+    domain: str = "فقه"
+    madhhab: Optional[str] = "حنبلي"
+    collection: Optional[str] = "c1_zad_fiqh_hanbali_1"
+    aliases: Optional[List[str]] = None
+
+
+class DeleteCatalogBookRequest(BaseModel):
+    title: str
+
+
+@router.get("/catalog")
+async def get_turath_catalog():
+    """Returns the list of active books and authors registered in Turath Qdrant catalog."""
+    from services.ai_rag_engine.app.config.turath_catalog_manager import turath_catalog_manager
+    books = turath_catalog_manager.get_all_books()
+    return {
+        "status": "success",
+        "total_books": len(books),
+        "books": books
+    }
+
+
+@router.post("/catalog/sync")
+async def sync_turath_catalog():
+    """Scans all registered active Qdrant collections to automatically extract and register indexed books."""
+    from services.ai_rag_engine.app.config.turath_catalog_manager import turath_catalog_manager
+    result = await turath_catalog_manager.sync_from_qdrant()
+    return result
+
+
+@router.post("/catalog/add")
+async def add_book_to_catalog(req: AddCatalogBookRequest):
+    """Manually adds or updates a book in the Turath catalog."""
+    from services.ai_rag_engine.app.config.turath_catalog_manager import turath_catalog_manager
+    entry = turath_catalog_manager.add_book(
+        title=req.title,
+        author=req.author,
+        domain=req.domain,
+        madhhab=req.madhhab,
+        collection=req.collection,
+        aliases=req.aliases or []
+    )
+    return {
+        "status": "success",
+        "message": f"تمت إضافة الكتاب '{req.title}' بنجاح إلى فهرس تراث المعتمد.",
+        "book": entry
+    }
+
+
+@router.delete("/catalog")
+async def delete_book_from_catalog(req: DeleteCatalogBookRequest):
+    """Deletes a book from the Turath catalog."""
+    from services.ai_rag_engine.app.config.turath_catalog_manager import turath_catalog_manager
+    success = turath_catalog_manager.delete_book(req.title)
+    if not success:
+        raise HTTPException(status_code=404, detail=f"Book '{req.title}' not found in Turath catalog.")
+    return {
+        "status": "success",
+        "message": f"تم حذف الكتاب '{req.title}' من فهرس تراث."
+    }
+

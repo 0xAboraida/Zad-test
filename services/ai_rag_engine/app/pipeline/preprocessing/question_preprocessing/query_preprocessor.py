@@ -114,13 +114,23 @@ class QueryPreprocessor:
         DynamicSchema = get_schema_for_domain(domain)
 
         # ── 1. Primary: Gemini Multi-Key Rotation Pool ───────────────────────
-        from services.ai_rag_engine.app.config.key_manager import gemini_key_manager
+        from services.ai_rag_engine.app.config.key_manager import (
+            UserApiKeyError,
+            classify_user_key_exception,
+            gemini_key_manager,
+            is_using_user_keys,
+            redact_api_keys,
+        )
 
+        byok_active = is_using_user_keys()
         all_keys = [k for k in gemini_key_manager.get_all_keys() if k and k.strip()]
-        if not all_keys:
+        if not byok_active and not all_keys:
             single_key = os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY")
             if single_key:
                 all_keys = [single_key.strip()]
+
+        if byok_active and not all_keys:
+            raise UserApiKeyError(*classify_user_key_exception(None))
 
         valid_keys = [k for k in all_keys if k.startswith("AIzaSy") or k.startswith("AQ.") or len(k) > 15]
         if not valid_keys and all_keys:
@@ -130,6 +140,7 @@ class QueryPreprocessor:
         if "lite" not in settings.LLM_MODEL_NAME.lower():
             extra_kwargs["thinking_budget"] = 0
 
+        last_gemini_exc: Optional[Exception] = None
         for attempt, key in enumerate(valid_keys):
             try:
                 logger.info(f"[Preprocessor] Extraction via Gemini (Attempt {attempt+1}/{len(valid_keys)})")
@@ -155,9 +166,15 @@ class QueryPreprocessor:
                 return result
 
             except Exception as e:
-                err_str = str(e)
+                last_gemini_exc = e
+                err_str = redact_api_keys(e)
                 logger.warning(f"[Preprocessor] Gemini attempt {attempt+1} failed: {err_str[:120]}...")
                 continue
+
+        if byok_active:
+            status_code, err_msg = classify_user_key_exception(last_gemini_exc)
+            logger.warning(f"[Preprocessor] All user Gemini keys failed (HTTP {status_code}); skipping Groq fallback.")
+            raise UserApiKeyError(status_code, err_msg)
 
         # ── 2. Fallback: Groq ────────────────────────────────────────────────
         if settings.GROQ_API_KEY:

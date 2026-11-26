@@ -5,7 +5,7 @@ Parses Turath's titletree / headings structure into logical node boundaries
 with exact start/end page spans and multi-level hierarchical paths.
 """
 
-from typing import List, Dict, Any
+from typing import List, Dict, Any, Optional
 from ..models import TurathNodeBoundary
 
 
@@ -15,7 +15,11 @@ class TurathTOCParser:
     """
 
     @classmethod
-    def parse_boundaries(cls, titletree: List[Dict[str, Any]]) -> List[TurathNodeBoundary]:
+    def parse_boundaries(
+        cls,
+        titletree: List[Dict[str, Any]],
+        total_pages: Optional[int] = None
+    ) -> List[TurathNodeBoundary]:
         """
         Traverses the headings list and constructs node boundaries with start and end pages.
         """
@@ -37,11 +41,11 @@ class TurathTOCParser:
 
             start_page = item.get("page", 1)
 
-            # End page is the start page of the next heading or default offset
+            # End page is the start page of the next heading or full book bound
             if i + 1 < len(titletree):
                 end_page = titletree[i + 1].get("page", start_page)
             else:
-                end_page = start_page + 10
+                end_page = max(start_page, total_pages) if total_pages else start_page + 10
 
             boundaries.append(
                 TurathNodeBoundary(
