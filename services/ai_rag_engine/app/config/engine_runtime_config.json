@@ -1,4 +1,4 @@
 {
-  "engine_mode": "turath",
+  "engine_mode": "mongo",
   "use_reranker": false
 }
