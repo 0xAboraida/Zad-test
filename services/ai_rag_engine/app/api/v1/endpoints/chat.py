@@ -79,6 +79,36 @@ def _bind_request_gemini_keys(
     return set_user_gemini_keys(combined)
 
 
+_TRANSIENT_PROBE_MARKERS = (
+    "timed out",
+    "timeout",
+    "deadline_exceeded",
+    "connecterror",
+    "connection",
+    "ssl",
+    "dns",
+    "nameresolution",
+    "unreachable",
+    "reset by peer",
+    "502",
+    "503",
+    "504",
+    "unavailable",
+    "high demand",
+)
+
+
+def _is_transient_probe_error(
+    exc: Exception, safe_err_lower: Optional[str] = None
+) -> bool:
+    err_lower = (
+        safe_err_lower if safe_err_lower is not None else redact_api_keys(exc).lower()
+    )
+    return isinstance(exc, (TimeoutError, asyncio.TimeoutError)) or any(
+        m in err_lower for m in _TRANSIENT_PROBE_MARKERS
+    )
+
+
 async def _invoke_validation_probe(
     clean_key: str,
     model_name: str,
@@ -98,7 +128,12 @@ async def _invoke_validation_probe(
         temperature=0.0,
         **extra_kwargs,
     )
-    await asyncio.wait_for(llm.ainvoke([HumanMessage(content="1")]), timeout=22)
+    # Run synchronous invoke in a worker thread to avoid google-genai's
+    # unawaited ClientResponse.json warning under async timeout cancellation.
+    await asyncio.wait_for(
+        asyncio.to_thread(llm.invoke, [HumanMessage(content="1")]),
+        timeout=22,
+    )
 
 
 def _classify_validation_failure(
@@ -120,6 +155,7 @@ def _classify_validation_failure(
         )
 
     short_reason = (safe_raw.splitlines()[0] if safe_raw else type(exc).__name__)[:340]
+    note_part = f" {extra_note}" if extra_note else ""
     logger.warning(
         f"[KeyValidation] Key {hint} rejected (model={settings.LLM_MODEL_NAME}, vertex_supported={supports_vertexai_mode()}): {safe_raw[:340]}"
     )
@@ -156,7 +192,6 @@ def _classify_validation_failure(
             "location is not supported" in safe_err or "failed_precondition" in safe_err
         ):
             extra_hint = " (الخدمة أو المنطقة غير مفعّلة لهذا المفتاح في Google Cloud)."
-        note_part = f" {extra_note}" if extra_note else ""
         return KeyValidationItem(
             key_hint=hint,
             status="invalid",
@@ -164,36 +199,22 @@ def _classify_validation_failure(
             message=f"{classified_msg}{extra_hint}{note_part} [{short_reason}]",
         )
 
-    is_network_or_timeout = isinstance(
-        exc, (TimeoutError, asyncio.TimeoutError)
-    ) or any(
-        m in safe_err
-        for m in (
-            "timed out",
-            "timeout",
-            "deadline_exceeded",
-            "connecterror",
-            "connection",
-            "ssl",
-            "dns",
-            "nameresolution",
-            "unreachable",
-            "reset by peer",
-            "502",
-            "503",
-            "504",
-            "service unavailable",
+    if _is_transient_probe_error(exc, safe_err):
+        is_overload = any(
+            m in safe_err for m in ("503", "unavailable", "high demand")
         )
-    )
-    if is_network_or_timeout:
+        base_msg = (
+            "نموذج الفحص يعاني حالياً من ضغط مؤقت من خوادم Google."
+            if is_overload
+            else "تعذر التحقق من المفتاح مؤقتاً بسبب اتصال الشبكة أو المهلة."
+        )
         return KeyValidationItem(
             key_hint=hint,
             status="error",
             is_valid=False,
-            message="تعذر التحقق من المفتاح مؤقتاً بسبب اتصال الشبكة أو المهلة. يمكنك المحاولة مرة أخرى.",
+            message=f"{base_msg}{note_part} يمكنك المحاولة مرة أخرى [{short_reason}]",
         )
 
-    note_part = f" {extra_note}" if extra_note else ""
     return KeyValidationItem(
         key_hint=hint,
         status="invalid",
@@ -219,9 +240,6 @@ async def _validate_single_gemini_key(raw_key: str) -> KeyValidationItem:
     initial_vertex = is_vertex_express_key(clean_key)
 
     attempts: List[tuple[str, bool, bool]] = [(model_name, True, initial_vertex)]
-    if clean_key.startswith("AQ.") and supports_vertexai_mode():
-        alt_vertex = not initial_vertex
-        attempts.append((model_name, True, alt_vertex))
 
     idx = 0
     while idx < len(attempts):
@@ -247,13 +265,6 @@ async def _validate_single_gemini_key(raw_key: str) -> KeyValidationItem:
                 attempts.insert(idx, (probe_model, False, use_vertex))
                 continue
 
-            if (
-                ("not_found" in err_lower or "404" in err_lower)
-                and probe_model != "gemini-2.5-flash"
-                and ("gemini-2.5-flash", use_tb, use_vertex) not in attempts
-            ):
-                attempts.append(("gemini-2.5-flash", use_tb, use_vertex))
-
             # If status is 429 quota, no need to probe further modes — the key authenticated cleanly
             status_code, _ = classify_user_key_exception(exc)
             if status_code == 429:
@@ -262,21 +273,53 @@ async def _validate_single_gemini_key(raw_key: str) -> KeyValidationItem:
                 dev_exc = exc
                 break
 
+            # Overload / gateway timeout on Google's side won't be solved by switching to Vertex API
+            if _is_transient_probe_error(exc, err_lower):
+                break
+
+            if (
+                ("not_found" in err_lower or "404" in err_lower)
+                and probe_model != "gemini-2.5-flash"
+                and ("gemini-2.5-flash", use_tb, use_vertex) not in attempts
+            ):
+                attempts.append(("gemini-2.5-flash", use_tb, use_vertex))
+
+            if clean_key.startswith("AQ.") and supports_vertexai_mode():
+                alt_vertex = (probe_model, True, not use_vertex)
+                if alt_vertex not in attempts:
+                    attempts.append(alt_vertex)
+
     # Do not let a secondary Vertex Express probe ("Agent Platform API has not been used")
     # mask the primary Gemini Developer API error when an AI Studio key fails.
     primary_exc = dev_exc or last_exc or RuntimeError("Unknown error")
     extra_note = ""
 
-    # Diagnostic check: if primary model failed with non-429 on Developer API, test gemini-2.5-flash
-    # to clarify whether the key itself is invalid or only settings.LLM_MODEL_NAME is blocked.
+    # Fallback / diagnostic check on Developer API with gemini-2.5-flash:
+    # - If the primary model failed due to transient 503/504 overload/timeout and gemini-2.5-flash succeeds,
+    #   the key itself is valid and authenticated -> accept it with a clear note.
+    # - If the primary model returned a non-429 rejection, check whether gemini-2.5-flash works to isolate the cause.
     if dev_exc is not None and model_name != "gemini-2.5-flash":
         primary_status, _ = classify_user_key_exception(primary_exc)
         if primary_status != 429:
+            primary_is_transient = _is_transient_probe_error(primary_exc)
             try:
                 await _invoke_validation_probe(clean_key, "gemini-2.5-flash", True, False)
+                if primary_is_transient:
+                    if clean_key.startswith("AQ."):
+                        mark_vertex_express_key(clean_key, False)
+                    return KeyValidationItem(
+                        key_hint=hint,
+                        status="valid",
+                        is_valid=True,
+                        message=(
+                            f"المفتاح صالح ويعمل بنجاح (تم التحقق عبر gemini-2.5-flash "
+                            f"بسبب ضغط أو مهلة مؤقتة على {model_name})."
+                        ),
+                    )
                 extra_note = f"(المفتاح نفسه يعمل على gemini-2.5-flash لكن الموديل '{model_name}' مرفوض من حسابك)"
-            except Exception:
-                pass
+            except Exception as fallback_exc:
+                if primary_is_transient and not _is_transient_probe_error(fallback_exc):
+                    primary_exc = fallback_exc
 
     return _classify_validation_failure(clean_key, primary_exc, extra_note=extra_note)
 
