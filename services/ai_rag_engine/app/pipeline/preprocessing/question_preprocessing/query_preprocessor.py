@@ -29,6 +29,7 @@ if project_root and str(project_root) not in sys.path:
     sys.path.append(str(project_root))
 
 from dotenv import load_dotenv
+
 if project_root:
     env_path = project_root / "services" / "ai_rag_engine" / ".env"
     if env_path.exists():
@@ -39,7 +40,11 @@ else:
     load_dotenv()
 
 from langchain_core.prompts import PromptTemplate
-from langchain_google_genai import ChatGoogleGenerativeAI, HarmCategory, HarmBlockThreshold
+from langchain_google_genai import (
+    ChatGoogleGenerativeAI,
+    HarmCategory,
+    HarmBlockThreshold,
+)
 from langchain_groq import ChatGroq
 from services.ai_rag_engine.app.config.settings import settings
 from services.ai_rag_engine.app.pipeline.preprocessing.question_preprocessing.models import (
@@ -110,7 +115,7 @@ class QueryPreprocessor:
         formatted_prompt = self.prompt_template.format(
             chat_history=history_str, user_input=user_input, domain=domain
         )
-        
+
         DynamicSchema = get_schema_for_domain(domain)
 
         # ── 1. Primary: Gemini Multi-Key Rotation Pool ───────────────────────
@@ -133,7 +138,11 @@ class QueryPreprocessor:
         if byok_active and not all_keys:
             raise UserApiKeyError(*classify_user_key_exception(None))
 
-        valid_keys = [k for k in all_keys if k.startswith("AIzaSy") or k.startswith("AQ.") or len(k) > 15]
+        valid_keys = [
+            k
+            for k in all_keys
+            if k.startswith("AIzaSy") or k.startswith("AQ.") or len(k) > 15
+        ]
         if not valid_keys and all_keys:
             valid_keys = all_keys
 
@@ -144,7 +153,9 @@ class QueryPreprocessor:
         last_gemini_exc: Optional[Exception] = None
         for attempt, key in enumerate(valid_keys):
             try:
-                logger.info(f"[Preprocessor] Extraction via Gemini (Attempt {attempt+1}/{len(valid_keys)})")
+                logger.info(
+                    f"[Preprocessor] Extraction via Gemini (Attempt {attempt+1}/{len(valid_keys)})"
+                )
                 raw_result = await call_with_aq_vertex_fallback(
                     lambda bk: ChatGoogleGenerativeAI(
                         model=settings.LLM_MODEL_NAME,
@@ -165,24 +176,32 @@ class QueryPreprocessor:
                     key,
                 )
                 result = self._post_process_result(raw_result, domain)
-                logger.info(f"[Preprocessor] Successfully processed {result.total_questions} question(s) via Gemini.")
+                logger.info(
+                    f"[Preprocessor] Successfully processed {result.total_questions} question(s) via Gemini."
+                )
                 return result
 
             except Exception as e:
                 last_gemini_exc = e
                 err_str = redact_api_keys(e)
-                logger.warning(f"[Preprocessor] Gemini attempt {attempt+1} failed: {err_str[:120]}...")
+                logger.warning(
+                    f"[Preprocessor] Gemini attempt {attempt+1} failed: {err_str[:120]}..."
+                )
                 continue
 
         if byok_active:
             status_code, err_msg = classify_user_key_exception(last_gemini_exc)
-            logger.warning(f"[Preprocessor] All user Gemini keys failed (HTTP {status_code}); skipping Groq fallback.")
+            logger.warning(
+                f"[Preprocessor] All user Gemini keys failed (HTTP {status_code}); skipping Groq fallback."
+            )
             raise UserApiKeyError(status_code, err_msg)
 
         # ── 2. Fallback: Groq ────────────────────────────────────────────────
         if settings.GROQ_API_KEY:
             try:
-                logger.info(f"[Preprocessor] Fallback to Groq ({settings.GROQ_MODEL_NAME})...")
+                logger.info(
+                    f"[Preprocessor] Fallback to Groq ({settings.GROQ_MODEL_NAME})..."
+                )
                 groq_llm = ChatGroq(
                     api_key=settings.GROQ_API_KEY,
                     model_name=settings.GROQ_MODEL_NAME,
@@ -191,9 +210,13 @@ class QueryPreprocessor:
                 structured_groq = groq_llm.with_structured_output(DynamicSchema)
                 raw_result = await structured_groq.ainvoke(formatted_prompt)
                 result = self._post_process_result(raw_result, domain)
-                logger.info(f"[Preprocessor] Successfully processed {result.total_questions} question(s) via Groq.")
+                logger.info(
+                    f"[Preprocessor] Successfully processed {result.total_questions} question(s) via Groq."
+                )
                 return result
             except Exception as groq_e:
                 logger.error(f"[Preprocessor] Groq fallback failed: {groq_e}")
 
-        raise RuntimeError("[Preprocessor] All LLM providers (Gemini & Groq) failed to process the query.")
+        raise RuntimeError(
+            "[Preprocessor] All LLM providers (Gemini & Groq) failed to process the query."
+        )

@@ -10,9 +10,9 @@ Flow:
     4. Response: Returns the resulting generated answer and structured citations in JSON format.
 
 Why this file?
-    Separating the REST API routing logic from the core pipeline (`orchestrator.py`) 
-    ensures that our RAG engine remains decoupled from FastAPI. This makes the system 
-    easier to test, and allows us to swap out frameworks in the future without touching 
+    Separating the REST API routing logic from the core pipeline (`orchestrator.py`)
+    ensures that our RAG engine remains decoupled from FastAPI. This makes the system
+    easier to test, and allows us to swap out frameworks in the future without touching
     the core AI logic.
 """
 
@@ -54,6 +54,7 @@ router = APIRouter()
 from services.ai_rag_engine.app.config.settings import settings
 
 DOMAIN_MAPPING = settings.DOMAIN_MAPPING
+
 
 def _mask_key_hint(api_key: str) -> str:
     clean = (api_key or "").strip()
@@ -112,6 +113,11 @@ def _classify_validation_failure(clean_key: str, exc: Exception) -> KeyValidatio
             message=classified_msg,
         )
 
+    short_reason = (safe_raw.splitlines()[0] if safe_raw else type(exc).__name__)[:160]
+    logger.warning(
+        f"[KeyValidation] Key {hint} rejected (model={settings.LLM_MODEL_NAME}, vertex_supported={supports_vertexai_mode()}): {safe_raw[:220]}"
+    )
+
     if any(
         m in safe_err
         for m in (
@@ -136,19 +142,24 @@ def _classify_validation_failure(clean_key: str, exc: Exception) -> KeyValidatio
     ):
         extra_hint = ""
         if clean_key.startswith("AQ.") and any(
-            m in safe_err for m in ("oauth", "not supported", "api key not valid", "api_key_invalid")
+            m in safe_err
+            for m in ("oauth", "not supported", "api key not valid", "api_key_invalid")
         ):
             extra_hint = " (تأكد أن المفتاح من نوع Gemini API في Google AI Studio وليس مفتاح خدمة مقيدة أو مشروع غير مفعّل عليه Gemini API)."
-        elif "location is not supported" in safe_err or "failed_precondition" in safe_err:
+        elif (
+            "location is not supported" in safe_err or "failed_precondition" in safe_err
+        ):
             extra_hint = " (الخدمة أو المنطقة غير مفعّلة لهذا المفتاح في Google Cloud)."
         return KeyValidationItem(
             key_hint=hint,
             status="invalid",
             is_valid=False,
-            message=f"{classified_msg}{extra_hint}",
+            message=f"{classified_msg}{extra_hint} [{short_reason}]",
         )
 
-    is_network_or_timeout = isinstance(exc, (TimeoutError, asyncio.TimeoutError)) or any(
+    is_network_or_timeout = isinstance(
+        exc, (TimeoutError, asyncio.TimeoutError)
+    ) or any(
         m in safe_err
         for m in (
             "timed out",
@@ -168,7 +179,6 @@ def _classify_validation_failure(clean_key: str, exc: Exception) -> KeyValidatio
         )
     )
     if is_network_or_timeout:
-        logger.warning(f"[KeyValidation] Network/timeout validation error for {hint}: {safe_raw[:150]}")
         return KeyValidationItem(
             key_hint=hint,
             status="error",
@@ -176,8 +186,6 @@ def _classify_validation_failure(clean_key: str, exc: Exception) -> KeyValidatio
             message="تعذر التحقق من المفتاح مؤقتاً بسبب اتصال الشبكة أو المهلة. يمكنك المحاولة مرة أخرى.",
         )
 
-    short_reason = (safe_raw.splitlines()[0] if safe_raw else type(exc).__name__)[:140]
-    logger.warning(f"[KeyValidation] Validation error for {hint}: {safe_raw[:200]}")
     return KeyValidationItem(
         key_hint=hint,
         status="invalid",
@@ -241,16 +249,29 @@ async def _validate_single_gemini_key(raw_key: str) -> KeyValidationItem:
                     mark_vertex_express_key(clean_key, use_vertex)
                 break
 
-    return _classify_validation_failure(clean_key, last_exc or RuntimeError("Unknown error"))
+    return _classify_validation_failure(
+        clean_key, last_exc or RuntimeError("Unknown error")
+    )
 
 
-@router.post("/validate-keys", response_model=ValidateKeysResponse, summary="Validate user-supplied Gemini API keys")
+@router.post(
+    "/validate-keys",
+    response_model=ValidateKeysResponse,
+    summary="Validate user-supplied Gemini API keys",
+)
 async def validate_keys_endpoint(payload: ValidateKeysRequest):
-    results = await asyncio.gather(*(_validate_single_gemini_key(k) for k in payload.keys))
+    results = await asyncio.gather(
+        *(_validate_single_gemini_key(k) for k in payload.keys)
+    )
     return ValidateKeysResponse(results=list(results))
 
 
-@router.post("/ask", response_model=ChatResponse, response_model_exclude_none=True, summary="Get a chat response based on RAG")
+@router.post(
+    "/ask",
+    response_model=ChatResponse,
+    response_model_exclude_none=True,
+    summary="Get a chat response based on RAG",
+)
 async def chat_endpoint(
     request: ChatRequest,
     x_gemini_api_keys: Optional[str] = Header(default=None, alias="X-Gemini-Api-Keys"),
@@ -265,22 +286,27 @@ async def chat_endpoint(
         key_token = _bind_request_gemini_keys(x_gemini_api_keys, request.user_api_keys)
 
         import datetime
+
         logger.info(f"\n{'=' * 70}")
         current_time = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        logger.info(f"🚀 [{current_time}] Received API request for /ask | Session ID: {request.session_id} | Domain: {domain_str}")
+        logger.info(
+            f"🚀 [{current_time}] Received API request for /ask | Session ID: {request.session_id} | Domain: {domain_str}"
+        )
 
         response_data = await orchestrator.generate_chat_response(
             query=request.query,
             domain=domain_str,
             session_id=request.session_id,
             response_mode=request.response_mode or "student",
-            preferred_engine=request.preferred_engine
+            preferred_engine=request.preferred_engine,
         )
 
         return response_data
 
     except UserApiKeyError as uke:
-        logger.warning(f"[ChatEndpoint] BYOK Gemini error (HTTP {uke.status_code}): {uke.message}")
+        logger.warning(
+            f"[ChatEndpoint] BYOK Gemini error (HTTP {uke.status_code}): {uke.message}"
+        )
         raise HTTPException(status_code=uke.status_code, detail=uke.message)
     except HTTPException:
         raise
@@ -297,17 +323,20 @@ async def transcribe_endpoint(file: UploadFile = File(...)):
         # pyrefly: ignore [missing-attribute]
         if not file.content_type.startswith("audio/"):
             raise HTTPException(status_code=400, detail="File must be an audio format")
-            
+
         transcription = await audio_service.transcribe_audio(file)
         return {"text": transcription}
-        
+
     except HTTPException:
         raise
     except ValueError as ve:
         raise HTTPException(status_code=500, detail=str(ve))
     except Exception as e:
         logger.error(f"Error in transcribe endpoint: {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail="Error processing audio transcription")
+        raise HTTPException(
+            status_code=500, detail="Error processing audio transcription"
+        )
+
 
 @router.post("/chunks", summary="Voice-optimized endpoint for retrieving raw chunks")
 async def chunks_endpoint(
@@ -337,11 +366,13 @@ async def chunks_endpoint(
             query=request.query,
             domain=domain_str,
             session_id=request.session_id,
-            preferred_engine=request.preferred_engine
+            preferred_engine=request.preferred_engine,
         )
         return result
     except UserApiKeyError as uke:
-        logger.warning(f"[ChunksEndpoint] BYOK Gemini error (HTTP {uke.status_code}): {uke.message}")
+        logger.warning(
+            f"[ChunksEndpoint] BYOK Gemini error (HTTP {uke.status_code}): {uke.message}"
+        )
         raise HTTPException(status_code=uke.status_code, detail=uke.message)
     except HTTPException:
         raise
