@@ -91,6 +91,11 @@ class HybridRetriever(BaseRetriever):
         # Fetch more candidates per retriever to maximize fusion quality
         candidate_k = top_k * self.dense_top_k_multiplier
 
+        # Embed ONCE and share across dense + sparse retrieval
+        embed_t = time.time()
+        shared_embedding = self.dense_retriever.embedding_model.embed_query(query)
+        logger.info(f"[Timer] Sync shared embedding took {time.time() - embed_t:.2f}s")
+
         # ============================================
         # Step 1: Run Dense retrieval
         # ============================================
@@ -100,6 +105,7 @@ class HybridRetriever(BaseRetriever):
             collection_name=collection_name,
             top_k=candidate_k,
             filters=filters,
+            embedding_result=shared_embedding,
         )
         logger.info(f"[Timer] Dense retrieval took {time.time() - dense_t:.2f}s")
 
@@ -112,6 +118,7 @@ class HybridRetriever(BaseRetriever):
             collection_name=collection_name,
             top_k=candidate_k,
             filters=filters,
+            embedding_result=shared_embedding,
         )
         logger.info(f"[Timer] Sparse retrieval took {time.time() - sparse_t:.2f}s")
 
