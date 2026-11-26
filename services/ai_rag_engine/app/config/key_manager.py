@@ -15,20 +15,93 @@ Why a Key Manager?
     across all incoming user requests, effectively bypassing rate limits.
 """
 
+import hashlib
 import re
 import threading
+from collections import OrderedDict
 from contextvars import ContextVar, Token
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 from services.ai_rag_engine.app.config.settings import settings
 
-_GEMINI_KEY_PATTERN = re.compile(r"AIza[0-9A-Za-z_-]{10,}")
+_GEMINI_KEY_PATTERN = re.compile(r"(?:AIza[0-9A-Za-z_-]{10,}|AQ\.[0-9A-Za-z_.-]{10,})")
+_VERTEX_CACHE_LOCK = threading.Lock()
+_VERTEX_EXPRESS_KEYS: "OrderedDict[str, bool]" = OrderedDict()
+_VERTEX_CACHE_MAX = 256
+_VERTEX_FIELD_SUPPORTED: Optional[bool] = None
+
+
+def supports_vertexai_mode() -> bool:
+    """Checks once whether the installed ChatGoogleGenerativeAI accepts vertexai=True."""
+    global _VERTEX_FIELD_SUPPORTED
+    if _VERTEX_FIELD_SUPPORTED is not None:
+        return _VERTEX_FIELD_SUPPORTED
+    try:
+        from langchain_google_genai import ChatGoogleGenerativeAI
+
+        fields = getattr(ChatGoogleGenerativeAI, "model_fields", None) or getattr(
+            ChatGoogleGenerativeAI, "__fields__", {}
+        )
+        _VERTEX_FIELD_SUPPORTED = "vertexai" in fields
+    except Exception:
+        _VERTEX_FIELD_SUPPORTED = False
+    return _VERTEX_FIELD_SUPPORTED
+
+
+def _key_digest(api_key: str) -> str:
+    return hashlib.sha256((api_key or "").strip().encode("utf-8")).hexdigest()
+
+
+def is_vertex_express_key(api_key: str) -> bool:
+    digest = _key_digest(api_key)
+    with _VERTEX_CACHE_LOCK:
+        return bool(_VERTEX_EXPRESS_KEYS.get(digest, False))
+
+
+def mark_vertex_express_key(api_key: str, enabled: bool = True) -> None:
+    digest = _key_digest(api_key)
+    with _VERTEX_CACHE_LOCK:
+        _VERTEX_EXPRESS_KEYS[digest] = enabled
+        _VERTEX_EXPRESS_KEYS.move_to_end(digest)
+        while len(_VERTEX_EXPRESS_KEYS) > _VERTEX_CACHE_MAX:
+            _VERTEX_EXPRESS_KEYS.popitem(last=False)
+
+
+def get_gemini_backend_kwargs(api_key: str, force_vertex: Optional[bool] = None) -> Dict[str, object]:
+    """Returns {'vertexai': True} when an AQ. key is routed through Vertex AI Express Mode."""
+    use_vertex = is_vertex_express_key(api_key) if force_vertex is None else bool(force_vertex)
+    if use_vertex and supports_vertexai_mode():
+        return {"vertexai": True}
+    return {}
+
+
+async def call_with_aq_vertex_fallback(build_fn, invoke_fn, api_key: str):
+    """Runs an async Gemini call, retrying once via Vertex Express if an AQ. key rejects Developer API."""
+    try:
+        client = build_fn(get_gemini_backend_kwargs(api_key))
+        return await invoke_fn(client)
+    except Exception as exc:
+        status_code, _ = classify_user_key_exception(exc)
+        if (
+            status_code != 429
+            and api_key.startswith("AQ.")
+            and supports_vertexai_mode()
+            and not is_vertex_express_key(api_key)
+        ):
+            vertex_client = build_fn(get_gemini_backend_kwargs(api_key, force_vertex=True))
+            result = await invoke_fn(vertex_client)
+            mark_vertex_express_key(api_key, True)
+            return result
+        raise
 
 
 def redact_api_keys(value: object) -> str:
-    """Masks any Google API key substrings so keys never leak into logs or responses."""
+    """Masks any Google/Gemini API key substrings (AIza... and AQ....) so keys never leak into logs or responses."""
     if value is None:
         return ""
-    return _GEMINI_KEY_PATTERN.sub("AIza***", str(value))
+    return _GEMINI_KEY_PATTERN.sub(
+        lambda m: "AIza***" if m.group(0).startswith("AIza") else "AQ.***",
+        str(value),
+    )
 
 
 def parse_api_keys(raw_value: Optional[str]) -> List[str]:

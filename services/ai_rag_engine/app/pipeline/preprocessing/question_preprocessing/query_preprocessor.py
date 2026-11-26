@@ -116,6 +116,7 @@ class QueryPreprocessor:
         # ── 1. Primary: Gemini Multi-Key Rotation Pool ───────────────────────
         from services.ai_rag_engine.app.config.key_manager import (
             UserApiKeyError,
+            call_with_aq_vertex_fallback,
             classify_user_key_exception,
             gemini_key_manager,
             is_using_user_keys,
@@ -136,31 +137,33 @@ class QueryPreprocessor:
         if not valid_keys and all_keys:
             valid_keys = all_keys
 
-        extra_kwargs = {}
+        base_extra_kwargs = {}
         if "lite" not in settings.LLM_MODEL_NAME.lower():
-            extra_kwargs["thinking_budget"] = 0
+            base_extra_kwargs["thinking_budget"] = 0
 
         last_gemini_exc: Optional[Exception] = None
         for attempt, key in enumerate(valid_keys):
             try:
                 logger.info(f"[Preprocessor] Extraction via Gemini (Attempt {attempt+1}/{len(valid_keys)})")
-                gemini_llm = ChatGoogleGenerativeAI(
-                    model=settings.LLM_MODEL_NAME,
-                    google_api_key=key,
-                    max_retries=1,
-                    request_timeout=15,
-                    safety_settings={
-                        HarmCategory.HARM_CATEGORY_HARASSMENT: HarmBlockThreshold.BLOCK_NONE,
-                        HarmCategory.HARM_CATEGORY_HATE_SPEECH: HarmBlockThreshold.BLOCK_NONE,
-                        HarmCategory.HARM_CATEGORY_SEXUALLY_EXPLICIT: HarmBlockThreshold.BLOCK_NONE,
-                        HarmCategory.HARM_CATEGORY_DANGEROUS_CONTENT: HarmBlockThreshold.BLOCK_NONE,
-                    },
-                    temperature=self.temperature,
-                    **extra_kwargs
+                raw_result = await call_with_aq_vertex_fallback(
+                    lambda bk: ChatGoogleGenerativeAI(
+                        model=settings.LLM_MODEL_NAME,
+                        google_api_key=key,
+                        max_retries=1,
+                        request_timeout=15,
+                        safety_settings={
+                            HarmCategory.HARM_CATEGORY_HARASSMENT: HarmBlockThreshold.BLOCK_NONE,
+                            HarmCategory.HARM_CATEGORY_HATE_SPEECH: HarmBlockThreshold.BLOCK_NONE,
+                            HarmCategory.HARM_CATEGORY_SEXUALLY_EXPLICIT: HarmBlockThreshold.BLOCK_NONE,
+                            HarmCategory.HARM_CATEGORY_DANGEROUS_CONTENT: HarmBlockThreshold.BLOCK_NONE,
+                        },
+                        temperature=self.temperature,
+                        **base_extra_kwargs,
+                        **bk,
+                    ).with_structured_output(DynamicSchema),
+                    lambda structured: structured.ainvoke(formatted_prompt),
+                    key,
                 )
-
-                structured_gemini = gemini_llm.with_structured_output(DynamicSchema)
-                raw_result = await structured_gemini.ainvoke(formatted_prompt)
                 result = self._post_process_result(raw_result, domain)
                 logger.info(f"[Preprocessor] Successfully processed {result.total_questions} question(s) via Gemini.")
                 return result

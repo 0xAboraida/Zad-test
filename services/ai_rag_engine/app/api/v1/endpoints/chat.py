@@ -27,10 +27,14 @@ from langchain_google_genai import ChatGoogleGenerativeAI
 from services.ai_rag_engine.app.config.key_manager import (
     UserApiKeyError,
     classify_user_key_exception,
+    get_gemini_backend_kwargs,
+    is_vertex_express_key,
+    mark_vertex_express_key,
     parse_api_keys,
     redact_api_keys,
     reset_user_gemini_keys,
     set_user_gemini_keys,
+    supports_vertexai_mode,
 )
 from services.ai_rag_engine.app.config.settings import settings
 from services.ai_rag_engine.app.models.schemas import (
@@ -72,6 +76,116 @@ def _bind_request_gemini_keys(
     return set_user_gemini_keys(combined)
 
 
+async def _invoke_validation_probe(
+    clean_key: str,
+    model_name: str,
+    include_thinking_budget: bool,
+    force_vertex: bool,
+) -> None:
+    extra_kwargs: dict = {}
+    if include_thinking_budget and "lite" not in model_name.lower():
+        extra_kwargs["thinking_budget"] = 0
+    extra_kwargs.update(get_gemini_backend_kwargs(clean_key, force_vertex=force_vertex))
+
+    llm = ChatGoogleGenerativeAI(
+        model=model_name,
+        google_api_key=clean_key,
+        max_retries=0,
+        request_timeout=20,
+        temperature=0.0,
+        **extra_kwargs,
+    )
+    await asyncio.wait_for(llm.ainvoke([HumanMessage(content="1")]), timeout=22)
+
+
+def _classify_validation_failure(clean_key: str, exc: Exception) -> KeyValidationItem:
+    hint = _mask_key_hint(clean_key)
+    safe_raw = redact_api_keys(exc).strip()
+    safe_err = safe_raw.lower()
+    status_code, classified_msg = classify_user_key_exception(exc)
+
+    if status_code == 429:
+        return KeyValidationItem(
+            key_hint=hint,
+            status="quota_exceeded",
+            is_valid=False,
+            message=classified_msg,
+        )
+
+    if any(
+        m in safe_err
+        for m in (
+            "api_key_invalid",
+            "api key not valid",
+            "api_key",
+            "api key",
+            "expected oauth",
+            "api keys are not supported",
+            "401",
+            "403",
+            "permission_denied",
+            "permission denied",
+            "unauthenticated",
+            "invalid_argument",
+            "invalid argument",
+            "service_disabled",
+            "api_key_service_blocked",
+            "failed_precondition",
+            "location is not supported",
+        )
+    ):
+        extra_hint = ""
+        if clean_key.startswith("AQ.") and any(
+            m in safe_err for m in ("oauth", "not supported", "api key not valid", "api_key_invalid")
+        ):
+            extra_hint = " (تأكد أن المفتاح من نوع Gemini API في Google AI Studio وليس مفتاح خدمة مقيدة أو مشروع غير مفعّل عليه Gemini API)."
+        elif "location is not supported" in safe_err or "failed_precondition" in safe_err:
+            extra_hint = " (الخدمة أو المنطقة غير مفعّلة لهذا المفتاح في Google Cloud)."
+        return KeyValidationItem(
+            key_hint=hint,
+            status="invalid",
+            is_valid=False,
+            message=f"{classified_msg}{extra_hint}",
+        )
+
+    is_network_or_timeout = isinstance(exc, (TimeoutError, asyncio.TimeoutError)) or any(
+        m in safe_err
+        for m in (
+            "timed out",
+            "timeout",
+            "deadline_exceeded",
+            "connecterror",
+            "connection",
+            "ssl",
+            "dns",
+            "nameresolution",
+            "unreachable",
+            "reset by peer",
+            "502",
+            "503",
+            "504",
+            "service unavailable",
+        )
+    )
+    if is_network_or_timeout:
+        logger.warning(f"[KeyValidation] Network/timeout validation error for {hint}: {safe_raw[:150]}")
+        return KeyValidationItem(
+            key_hint=hint,
+            status="error",
+            is_valid=False,
+            message="تعذر التحقق من المفتاح مؤقتاً بسبب اتصال الشبكة أو المهلة. يمكنك المحاولة مرة أخرى.",
+        )
+
+    short_reason = (safe_raw.splitlines()[0] if safe_raw else type(exc).__name__)[:140]
+    logger.warning(f"[KeyValidation] Validation error for {hint}: {safe_raw[:200]}")
+    return KeyValidationItem(
+        key_hint=hint,
+        status="invalid",
+        is_valid=False,
+        message=f"تعذر قبول المفتاح من خادم Google ({short_reason}).",
+    )
+
+
 async def _validate_single_gemini_key(raw_key: str) -> KeyValidationItem:
     clean_key = (raw_key or "").strip()
     hint = _mask_key_hint(clean_key)
@@ -83,54 +197,51 @@ async def _validate_single_gemini_key(raw_key: str) -> KeyValidationItem:
             message="صيغة المفتاح غير صالحة أو قصيرة جداً.",
         )
 
-    extra_kwargs = {}
-    if "lite" not in settings.LLM_MODEL_NAME.lower():
-        extra_kwargs["thinking_budget"] = 0
+    model_name = settings.LLM_MODEL_NAME
+    last_exc: Optional[Exception] = None
+    initial_vertex = is_vertex_express_key(clean_key)
 
-    try:
-        llm = ChatGoogleGenerativeAI(
-            model=settings.LLM_MODEL_NAME,
-            google_api_key=clean_key,
-            max_retries=0,
-            max_output_tokens=16,
-            request_timeout=12,
-            temperature=0.0,
-            **extra_kwargs,
-        )
-        await llm.ainvoke([HumanMessage(content="1")])
-        return KeyValidationItem(
-            key_hint=hint,
-            status="valid",
-            is_valid=True,
-            message="المفتاح صالح ويعمل بنجاح.",
-        )
-    except Exception as exc:
-        safe_err = redact_api_keys(exc).lower()
-        status_code, classified_msg = classify_user_key_exception(exc)
-        if status_code == 429:
+    attempts: List[tuple[str, bool, bool]] = [(model_name, True, initial_vertex)]
+    if clean_key.startswith("AQ.") and supports_vertexai_mode() and not initial_vertex:
+        attempts.append((model_name, True, True))
+
+    idx = 0
+    while idx < len(attempts):
+        probe_model, use_tb, use_vertex = attempts[idx]
+        idx += 1
+        try:
+            await _invoke_validation_probe(clean_key, probe_model, use_tb, use_vertex)
+            if clean_key.startswith("AQ."):
+                mark_vertex_express_key(clean_key, use_vertex)
             return KeyValidationItem(
                 key_hint=hint,
-                status="quota_exceeded",
-                is_valid=False,
-                message=classified_msg,
+                status="valid",
+                is_valid=True,
+                message="المفتاح صالح ويعمل بنجاح.",
             )
-        if any(
-            m in safe_err
-            for m in ("api_key_invalid", "api key not valid", "401", "403", "permission_denied", "unauthenticated", "invalid argument")
-        ):
-            return KeyValidationItem(
-                key_hint=hint,
-                status="invalid",
-                is_valid=False,
-                message=classified_msg,
-            )
-        logger.warning(f"[KeyValidation] Unexpected validation error for {hint}: {safe_err[:150]}")
-        return KeyValidationItem(
-            key_hint=hint,
-            status="error",
-            is_valid=False,
-            message="تعذر التحقق من المفتاح مؤقتاً بسبب اتصال الشبكة أو المهلة. يمكنك المحاولة مرة أخرى.",
-        )
+        except Exception as exc:
+            last_exc = exc
+            err_lower = redact_api_keys(exc).lower()
+
+            if use_tb and ("thinking" in err_lower or "thinking_budget" in err_lower):
+                attempts.insert(idx, (probe_model, False, use_vertex))
+                continue
+
+            if (
+                ("not_found" in err_lower or "404" in err_lower)
+                and probe_model != "gemini-2.5-flash"
+                and ("gemini-2.5-flash", use_tb, use_vertex) not in attempts
+            ):
+                attempts.append(("gemini-2.5-flash", use_tb, use_vertex))
+
+            # If status is 429 quota, no need to probe further modes — the key authenticated cleanly
+            status_code, _ = classify_user_key_exception(exc)
+            if status_code == 429:
+                if clean_key.startswith("AQ."):
+                    mark_vertex_express_key(clean_key, use_vertex)
+                break
+
+    return _classify_validation_failure(clean_key, last_exc or RuntimeError("Unknown error"))
 
 
 @router.post("/validate-keys", response_model=ValidateKeysResponse, summary="Validate user-supplied Gemini API keys")

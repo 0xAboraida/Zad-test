@@ -10,8 +10,12 @@ from services.ai_rag_engine.app.config.key_manager import (
     UserApiKeyError,
     classify_user_key_exception,
     gemini_key_manager,
+    get_gemini_backend_kwargs,
     is_using_user_keys,
+    is_vertex_express_key,
+    mark_vertex_express_key,
     redact_api_keys,
+    supports_vertexai_mode,
 )
 from langchain_google_genai import ChatGoogleGenerativeAI, HarmCategory, HarmBlockThreshold
 from langchain_core.messages import SystemMessage, HumanMessage
@@ -204,8 +208,9 @@ class ZadIntentClassifier:
     _user_cache_lock = threading.Lock()
     _USER_CACHE_MAX = 64
 
-    def _get_user_structured_model(self, api_key: str) -> Any:
-        key_hash = hashlib.sha256(api_key.encode("utf-8")).hexdigest()
+    def _get_user_structured_model(self, api_key: str, force_vertex: Optional[bool] = None) -> Any:
+        use_vertex = is_vertex_express_key(api_key) if force_vertex is None else force_vertex
+        key_hash = hashlib.sha256(f"{int(use_vertex)}:{api_key}".encode("utf-8")).hexdigest()
         with self._user_cache_lock:
             cached = self._user_models_cache.get(key_hash)
             if cached is not None:
@@ -213,9 +218,10 @@ class ZadIntentClassifier:
                 return cached
 
         model_name = getattr(self, "actual_model_name", None) or getattr(self, "model_name", None) or settings.LLM_MODEL_NAME
-        extra_kwargs = {}
+        extra_kwargs: dict[str, Any] = {}
         if "lite" not in model_name.lower():
             extra_kwargs["thinking_budget"] = 0
+        extra_kwargs.update(get_gemini_backend_kwargs(api_key, force_vertex=use_vertex))
 
         llm = ChatGoogleGenerativeAI(
             model=model_name,
@@ -264,8 +270,17 @@ class ZadIntentClassifier:
                     return self._finalize_result(result)
                 except Exception as e:
                     last_exc = e
+                    status_code, _ = classify_user_key_exception(e)
+                    if status_code != 429 and key.startswith("AQ.") and supports_vertexai_mode() and not is_vertex_express_key(key):
+                        try:
+                            vertex_model = self._get_user_structured_model(key, force_vertex=True)
+                            result = await vertex_model.ainvoke(messages)
+                            mark_vertex_express_key(key, True)
+                            return self._finalize_result(result)
+                        except Exception as ve:
+                            last_exc = ve
                     logger.debug(
-                        f"[ZadClassifier] User key attempt #{i+1} failed: {redact_api_keys(e)}"
+                        f"[ZadClassifier] User key attempt #{i+1} failed: {redact_api_keys(last_exc)}"
                     )
                     continue
 

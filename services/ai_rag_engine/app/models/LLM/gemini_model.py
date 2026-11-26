@@ -1,6 +1,7 @@
 from typing import AsyncGenerator
 from langchain_google_genai import ChatGoogleGenerativeAI
 from services.ai_rag_engine.app.config.settings import settings
+from services.ai_rag_engine.app.config.key_manager import get_gemini_backend_kwargs
 from .base import LLMModel
 
 class GeminiLLMModel(LLMModel):
@@ -13,6 +14,7 @@ class GeminiLLMModel(LLMModel):
         extra_kwargs = {}
         if "lite" not in settings.LLM_MODEL_NAME.lower():
             extra_kwargs["thinking_budget"] = 0
+        extra_kwargs.update(get_gemini_backend_kwargs(api_key))
 
         self._client = ChatGoogleGenerativeAI(
             model=settings.LLM_MODEL_NAME,

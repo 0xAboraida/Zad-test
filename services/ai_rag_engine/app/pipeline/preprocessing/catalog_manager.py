@@ -160,6 +160,7 @@ class CatalogManager:
         # ── 1. Primary: Gemini Multi-Key Rotation ────────────────────────────
         from services.ai_rag_engine.app.config.key_manager import (
             UserApiKeyError,
+            call_with_aq_vertex_fallback,
             classify_user_key_exception,
             gemini_key_manager,
             is_using_user_keys,
@@ -175,29 +176,33 @@ class CatalogManager:
         if not valid_keys and all_keys:
             valid_keys = all_keys
 
-        extra_kwargs = {}
+        base_extra_kwargs = {}
         if "lite" not in settings.LLM_MODEL_NAME.lower():
-            extra_kwargs["thinking_budget"] = 0
+            base_extra_kwargs["thinking_budget"] = 0
 
         last_gemini_exc: Optional[Exception] = None
         for attempt, key in enumerate(valid_keys):
             try:
                 logger.info(f"[CatalogManager] Answering via Gemini (Attempt {attempt+1}/{len(valid_keys)})...")
-                gemini_client = ChatGoogleGenerativeAI(
-                    model=settings.LLM_MODEL_NAME,
-                    google_api_key=key,
-                    max_retries=1,
-                    request_timeout=15,
-                    safety_settings={
-                        HarmCategory.HARM_CATEGORY_HARASSMENT: HarmBlockThreshold.BLOCK_NONE,
-                        HarmCategory.HARM_CATEGORY_HATE_SPEECH: HarmBlockThreshold.BLOCK_NONE,
-                        HarmCategory.HARM_CATEGORY_SEXUALLY_EXPLICIT: HarmBlockThreshold.BLOCK_NONE,
-                        HarmCategory.HARM_CATEGORY_DANGEROUS_CONTENT: HarmBlockThreshold.BLOCK_NONE,
-                    },
-                    temperature=0.1,
-                    **extra_kwargs
+                response = await call_with_aq_vertex_fallback(
+                    lambda bk: ChatGoogleGenerativeAI(
+                        model=settings.LLM_MODEL_NAME,
+                        google_api_key=key,
+                        max_retries=1,
+                        request_timeout=15,
+                        safety_settings={
+                            HarmCategory.HARM_CATEGORY_HARASSMENT: HarmBlockThreshold.BLOCK_NONE,
+                            HarmCategory.HARM_CATEGORY_HATE_SPEECH: HarmBlockThreshold.BLOCK_NONE,
+                            HarmCategory.HARM_CATEGORY_SEXUALLY_EXPLICIT: HarmBlockThreshold.BLOCK_NONE,
+                            HarmCategory.HARM_CATEGORY_DANGEROUS_CONTENT: HarmBlockThreshold.BLOCK_NONE,
+                        },
+                        temperature=0.1,
+                        **base_extra_kwargs,
+                        **bk,
+                    ),
+                    lambda client: client.ainvoke(messages),
+                    key,
                 )
-                response = await gemini_client.ainvoke(messages)
                 logger.info("[CatalogManager] Answer successfully generated via Gemini.")
                 return _extract_text_content(response.content)
             except Exception as e:
