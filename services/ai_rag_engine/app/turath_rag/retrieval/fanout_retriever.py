@@ -60,6 +60,9 @@ class TurathFanoutRetriever:
             if collection_name not in self._verified_collections:
                 exists = await qdrant.async_client.collection_exists(collection_name)
                 if not exists:
+                    logger.warning(
+                        f"[TurathFanoutRetriever] Collection '{collection_name}' not found on cluster '{cluster_id}' ({str(qdrant.url)[:30]}...)."
+                    )
                     return []
                 self._verified_collections.add(collection_name)
 
@@ -230,7 +233,7 @@ class TurathFanoutRetriever:
 
         if not fused_chunks:
             logs.append(f"⚠️ [{(time.time()-t0)*1000:.1f}ms] لم تتطابق أي قطعة في المجموعات المفحوصة.")
-            return [], logs
+            return [], [], logs
 
         # Format matched child chunks
         formatted_children = [
