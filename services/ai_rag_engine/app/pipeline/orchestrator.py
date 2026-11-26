@@ -355,47 +355,35 @@ class PipelineOrchestrator:
 
                 logger.info("-" * 70)
 
-                # Step 5: Retrieval (Dynamic routing based on runtime engine mode)
-                active_mode = (preferred_engine or engine_manager.get_mode()).lower().strip()
-                engine_used = active_mode
-                retrieval_start_time = time.time()
+            # Step 5: Retrieval (Dynamic routing based on runtime engine mode)
+            active_mode = (preferred_engine or engine_manager.get_mode()).lower().strip()
+            engine_used = active_mode
+            retrieval_start_time = time.time()
 
-                if active_mode == "turath":
-                    logger.info(f"{ORCH_TAG} [STEP 5] ⚡ TURATH STATELESS RETRIEVAL (0% Mongo)")
+            if active_mode == "turath":
+                logger.info(f"{ORCH_TAG} [STEP 5] ⚡ TURATH STATELESS RETRIEVAL (0% Mongo)")
+                parents = await self._retrieve_via_turath(
+                    queries=search_queries, domain=domain, madhhab=global_madhhab, multi_filters=multi_filters
+                )
+                engine_used = "turath"
+            elif active_mode == "mongo":
+                logger.info(f"{ORCH_TAG} [STEP 5] 🍃 MONGO HYBRID RETRIEVAL")
+                parents = await self.retrieval_service.retrieve_multi(
+                    queries=search_queries, 
+                    domain=domain, 
+                    madhhab=global_madhhab,
+                    custom_filters=None,
+                    multi_filters=multi_filters
+                )
+                engine_used = "mongo"
+            else:  # "auto" -> Turath primary, Mongo automatic fallback
+                logger.info(f"{ORCH_TAG} [STEP 5] 🛡️ AUTO-ROUTER RETRIEVAL (Primary: Turath, Fallback: Mongo)")
+                try:
                     parents = await self._retrieve_via_turath(
                         queries=search_queries, domain=domain, madhhab=global_madhhab, multi_filters=multi_filters
                     )
-                    engine_used = "turath"
-                elif active_mode == "mongo":
-                    logger.info(f"{ORCH_TAG} [STEP 5] 🍃 MONGO HYBRID RETRIEVAL")
-                    parents = await self.retrieval_service.retrieve_multi(
-                        queries=search_queries, 
-                        domain=domain, 
-                        madhhab=global_madhhab,
-                        custom_filters=None,
-                        multi_filters=multi_filters
-                    )
-                    engine_used = "mongo"
-                else:  # "auto" -> Turath primary, Mongo automatic fallback
-                    logger.info(f"{ORCH_TAG} [STEP 5] 🛡️ AUTO-ROUTER RETRIEVAL (Primary: Turath, Fallback: Mongo)")
-                    try:
-                        parents = await self._retrieve_via_turath(
-                            queries=search_queries, domain=domain, madhhab=global_madhhab, multi_filters=multi_filters
-                        )
-                        if not parents:
-                            logger.warning(f"{ORCH_TAG} [Auto-Router] Turath returned 0 results. Triggering automatic Fallback to Mongo!")
-                            parents = await self.retrieval_service.retrieve_multi(
-                                queries=search_queries, 
-                                domain=domain, 
-                                madhhab=global_madhhab,
-                                custom_filters=None,
-                                multi_filters=multi_filters
-                            )
-                            engine_used = "mongo (fallback)"
-                        else:
-                            engine_used = "turath"
-                    except Exception as err:
-                        logger.warning(f"{ORCH_TAG} [Auto-Router] Turath error ({err}). Triggering automatic Fallback to Mongo!")
+                    if not parents:
+                        logger.warning(f"{ORCH_TAG} [Auto-Router] Turath returned 0 results. Triggering automatic Fallback to Mongo!")
                         parents = await self.retrieval_service.retrieve_multi(
                             queries=search_queries, 
                             domain=domain, 
@@ -404,39 +392,51 @@ class PipelineOrchestrator:
                             multi_filters=multi_filters
                         )
                         engine_used = "mongo (fallback)"
-
-                logger.info(f"      {TIMER_TAG} Total Retrieval Pipeline took {time.time() - retrieval_start_time:.2f}s")
-                logger.info(f"      {RET_TAG} Found {len(parents) if parents else 0} parent context chunks.")
-                
-                if parents:
-                    logger.info(f"      {RET_TAG} Extracted Sources:")
-                    for i, p in enumerate(parents, 1):
-                        meta = p.metadata
-                        hierarchy = meta.get("hierarchy", "N/A")
-                        book_title = meta.get("book_title", "N/A")
-                        author = meta.get("author", "N/A")
-                        
-                        if isinstance(hierarchy, list):
-                            hierarchy_str = " > ".join([str(h) for h in hierarchy])
-                        else:
-                            hierarchy_str = str(hierarchy)
-                        if len(hierarchy_str) > 60:
-                            hierarchy_str = hierarchy_str[:57] + "..."
-                            
-                        logger.info(f"      {RET_TAG}      {i}. {book_title} ({author}) | {hierarchy_str}")
-
-                if not parents:
-                    logger.warning(
-                        f"      [Retrieval] No related texts found for query in domain='{domain}'."
+                    else:
+                        engine_used = "turath"
+                except Exception as err:
+                    logger.warning(f"{ORCH_TAG} [Auto-Router] Turath error ({err}). Triggering automatic Fallback to Mongo!")
+                    parents = await self.retrieval_service.retrieve_multi(
+                        queries=search_queries, 
+                        domain=domain, 
+                        madhhab=global_madhhab,
+                        custom_filters=None,
+                        multi_filters=multi_filters
                     )
-                    apology_msg = "عذراً، لم أتمكن من العثور على معلومات دقيقة في المصادر والكتب المعتمدة لدي للإجابة على هذا السؤال."
-                    
-                    if session_id:
-                        await memory_service.add_interaction(session_id, query, apology_msg)
-                    
-                    return {"answer": apology_msg, "citations": {}, "domain": domain, "response_mode": response_mode, "context": []}
+                    engine_used = "mongo (fallback)"
 
-                logger.info("-" * 70)
+            logger.info(f"      {TIMER_TAG} Total Retrieval Pipeline took {time.time() - retrieval_start_time:.2f}s")
+            logger.info(f"      {RET_TAG} Found {len(parents) if parents else 0} parent context chunks.")
+            
+            if parents:
+                logger.info(f"      {RET_TAG} Extracted Sources:")
+                for i, p in enumerate(parents, 1):
+                    meta = p.metadata
+                    hierarchy = meta.get("hierarchy", "N/A")
+                    book_title = meta.get("book_title", "N/A")
+                    author = meta.get("author", "N/A")
+                    
+                    if isinstance(hierarchy, list):
+                        hierarchy_str = " > ".join([str(h) for h in hierarchy])
+                    else:
+                        hierarchy_str = str(hierarchy)
+                    if len(hierarchy_str) > 60:
+                        hierarchy_str = hierarchy_str[:57] + "..."
+                        
+                    logger.info(f"      {RET_TAG}      {i}. {book_title} ({author}) | {hierarchy_str}")
+
+            if not parents:
+                logger.warning(
+                    f"      [Retrieval] No related texts found for query in domain='{domain}'."
+                )
+                apology_msg = "عذراً، لم أتمكن من العثور على معلومات دقيقة في المصادر والكتب المعتمدة لدي للإجابة على هذا السؤال."
+                
+                if session_id:
+                    await memory_service.add_interaction(session_id, query, apology_msg)
+                
+                return {"answer": apology_msg, "citations": {}, "domain": domain, "response_mode": response_mode, "context": []}
+
+            logger.info("-" * 70)
             
             # Step 6: Generation
             logger.info(f"{ORCH_TAG} [STEP 6] RESPONSE GENERATION")

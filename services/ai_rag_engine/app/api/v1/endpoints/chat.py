@@ -27,7 +27,9 @@ from langchain_google_genai import ChatGoogleGenerativeAI
 from services.ai_rag_engine.app.config.key_manager import (
     UserApiKeyError,
     classify_user_key_exception,
+    gemini_key_manager,
     get_gemini_backend_kwargs,
+    is_using_user_keys,
     is_vertex_express_key,
     mark_vertex_express_key,
     parse_api_keys,
@@ -289,8 +291,13 @@ async def chat_endpoint(
 
         logger.info(f"\n{'=' * 70}")
         current_time = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        if is_using_user_keys():
+            active_hints = [_mask_key_hint(k) for k in gemini_key_manager.get_all_keys()]
+            key_source_log = f"BYOK ({len(active_hints)} key(s): {', '.join(active_hints) or 'none'})"
+        else:
+            key_source_log = f"Platform (default, {len(gemini_key_manager.get_all_keys())} server key(s))"
         logger.info(
-            f"🚀 [{current_time}] Received API request for /ask | Session ID: {request.session_id} | Domain: {domain_str}"
+            f"🚀 [{current_time}] Received API request for /ask | Session ID: {request.session_id} | Domain: {domain_str} | KeySource: {key_source_log}"
         )
 
         response_data = await orchestrator.generate_chat_response(
