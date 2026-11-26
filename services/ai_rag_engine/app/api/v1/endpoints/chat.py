@@ -101,7 +101,11 @@ async def _invoke_validation_probe(
     await asyncio.wait_for(llm.ainvoke([HumanMessage(content="1")]), timeout=22)
 
 
-def _classify_validation_failure(clean_key: str, exc: Exception) -> KeyValidationItem:
+def _classify_validation_failure(
+    clean_key: str,
+    exc: Exception,
+    extra_note: str = "",
+) -> KeyValidationItem:
     hint = _mask_key_hint(clean_key)
     safe_raw = redact_api_keys(exc).strip()
     safe_err = safe_raw.lower()
@@ -115,9 +119,9 @@ def _classify_validation_failure(clean_key: str, exc: Exception) -> KeyValidatio
             message=classified_msg,
         )
 
-    short_reason = (safe_raw.splitlines()[0] if safe_raw else type(exc).__name__)[:160]
+    short_reason = (safe_raw.splitlines()[0] if safe_raw else type(exc).__name__)[:340]
     logger.warning(
-        f"[KeyValidation] Key {hint} rejected (model={settings.LLM_MODEL_NAME}, vertex_supported={supports_vertexai_mode()}): {safe_raw[:220]}"
+        f"[KeyValidation] Key {hint} rejected (model={settings.LLM_MODEL_NAME}, vertex_supported={supports_vertexai_mode()}): {safe_raw[:340]}"
     )
 
     if any(
@@ -147,16 +151,17 @@ def _classify_validation_failure(clean_key: str, exc: Exception) -> KeyValidatio
             m in safe_err
             for m in ("oauth", "not supported", "api key not valid", "api_key_invalid")
         ):
-            extra_hint = " (تأكد أن المفتاح من نوع Gemini API في Google AI Studio وليس مفتاح خدمة مقيدة أو مشروع غير مفعّل عليه Gemini API)."
+            extra_hint = " (تأكد أن المفتاح من نوع Gemini API في Google AI Studio وليس مفتاح خدمة مقيدة أو مشروع غير مفعّل عليه Generative Language API)."
         elif (
             "location is not supported" in safe_err or "failed_precondition" in safe_err
         ):
             extra_hint = " (الخدمة أو المنطقة غير مفعّلة لهذا المفتاح في Google Cloud)."
+        note_part = f" {extra_note}" if extra_note else ""
         return KeyValidationItem(
             key_hint=hint,
             status="invalid",
             is_valid=False,
-            message=f"{classified_msg}{extra_hint} [{short_reason}]",
+            message=f"{classified_msg}{extra_hint}{note_part} [{short_reason}]",
         )
 
     is_network_or_timeout = isinstance(
@@ -188,11 +193,12 @@ def _classify_validation_failure(clean_key: str, exc: Exception) -> KeyValidatio
             message="تعذر التحقق من المفتاح مؤقتاً بسبب اتصال الشبكة أو المهلة. يمكنك المحاولة مرة أخرى.",
         )
 
+    note_part = f" {extra_note}" if extra_note else ""
     return KeyValidationItem(
         key_hint=hint,
         status="invalid",
         is_valid=False,
-        message=f"تعذر قبول المفتاح من خادم Google ({short_reason}).",
+        message=f"تعذر قبول المفتاح من خادم Google ({short_reason}).{note_part}",
     )
 
 
@@ -208,12 +214,14 @@ async def _validate_single_gemini_key(raw_key: str) -> KeyValidationItem:
         )
 
     model_name = settings.LLM_MODEL_NAME
+    dev_exc: Optional[Exception] = None
     last_exc: Optional[Exception] = None
     initial_vertex = is_vertex_express_key(clean_key)
 
     attempts: List[tuple[str, bool, bool]] = [(model_name, True, initial_vertex)]
-    if clean_key.startswith("AQ.") and supports_vertexai_mode() and not initial_vertex:
-        attempts.append((model_name, True, True))
+    if clean_key.startswith("AQ.") and supports_vertexai_mode():
+        alt_vertex = not initial_vertex
+        attempts.append((model_name, True, alt_vertex))
 
     idx = 0
     while idx < len(attempts):
@@ -231,6 +239,8 @@ async def _validate_single_gemini_key(raw_key: str) -> KeyValidationItem:
             )
         except Exception as exc:
             last_exc = exc
+            if not use_vertex and dev_exc is None:
+                dev_exc = exc
             err_lower = redact_api_keys(exc).lower()
 
             if use_tb and ("thinking" in err_lower or "thinking_budget" in err_lower):
@@ -249,11 +259,26 @@ async def _validate_single_gemini_key(raw_key: str) -> KeyValidationItem:
             if status_code == 429:
                 if clean_key.startswith("AQ."):
                     mark_vertex_express_key(clean_key, use_vertex)
+                dev_exc = exc
                 break
 
-    return _classify_validation_failure(
-        clean_key, last_exc or RuntimeError("Unknown error")
-    )
+    # Do not let a secondary Vertex Express probe ("Agent Platform API has not been used")
+    # mask the primary Gemini Developer API error when an AI Studio key fails.
+    primary_exc = dev_exc or last_exc or RuntimeError("Unknown error")
+    extra_note = ""
+
+    # Diagnostic check: if primary model failed with non-429 on Developer API, test gemini-2.5-flash
+    # to clarify whether the key itself is invalid or only settings.LLM_MODEL_NAME is blocked.
+    if dev_exc is not None and model_name != "gemini-2.5-flash":
+        primary_status, _ = classify_user_key_exception(primary_exc)
+        if primary_status != 429:
+            try:
+                await _invoke_validation_probe(clean_key, "gemini-2.5-flash", True, False)
+                extra_note = f"(المفتاح نفسه يعمل على gemini-2.5-flash لكن الموديل '{model_name}' مرفوض من حسابك)"
+            except Exception:
+                pass
+
+    return _classify_validation_failure(clean_key, primary_exc, extra_note=extra_note)
 
 
 @router.post(

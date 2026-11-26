@@ -67,10 +67,10 @@ def mark_vertex_express_key(api_key: str, enabled: bool = True) -> None:
 
 
 def get_gemini_backend_kwargs(api_key: str, force_vertex: Optional[bool] = None) -> Dict[str, object]:
-    """Returns {'vertexai': True} when an AQ. key is routed through Vertex AI Express Mode."""
+    """Returns explicit vertexai flag when supported so AQ. AI Studio keys stay on Developer API unless Vertex Express is chosen."""
     use_vertex = is_vertex_express_key(api_key) if force_vertex is None else bool(force_vertex)
-    if use_vertex and supports_vertexai_mode():
-        return {"vertexai": True}
+    if supports_vertexai_mode():
+        return {"vertexai": bool(use_vertex)}
     return {}
 
 
