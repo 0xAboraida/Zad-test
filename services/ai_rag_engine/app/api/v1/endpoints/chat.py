@@ -18,6 +18,7 @@ Why this file?
 
 import logging
 import asyncio
+import re
 from typing import List, Optional
 from fastapi import APIRouter, Header, HTTPException, UploadFile, File
 from fastapi.responses import StreamingResponse
@@ -79,6 +80,20 @@ def _bind_request_gemini_keys(
     return set_user_gemini_keys(combined)
 
 
+_DEFAULT_FALLBACK_MODELS = ("gemini-3.8-flash", "gemini-3.6-flash")
+
+_EXCLUDED_MODEL_SUBSTRINGS = (
+    "embedding",
+    "imagen",
+    "veo",
+    "tts",
+    "robotics",
+    "computer-use",
+    "live",
+    "native-audio",
+    "aqa",
+)
+
 _TRANSIENT_PROBE_MARKERS = (
     "timed out",
     "timeout",
@@ -97,6 +112,26 @@ _TRANSIENT_PROBE_MARKERS = (
     "high demand",
 )
 
+_AUTH_REJECTION_MARKERS = (
+    "api_key_invalid",
+    "api key not valid",
+    "api_key",
+    "api key",
+    "expected oauth",
+    "api keys are not supported",
+    "401",
+    "403",
+    "permission_denied",
+    "permission denied",
+    "unauthenticated",
+    "invalid_argument",
+    "invalid argument",
+    "service_disabled",
+    "api_key_service_blocked",
+    "failed_precondition",
+    "location is not supported",
+)
+
 
 def _is_transient_probe_error(
     exc: Exception, safe_err_lower: Optional[str] = None
@@ -107,6 +142,123 @@ def _is_transient_probe_error(
     return isinstance(exc, (TimeoutError, asyncio.TimeoutError)) or any(
         m in err_lower for m in _TRANSIENT_PROBE_MARKERS
     )
+
+
+def _is_model_not_found_error(err_lower: str) -> bool:
+    return (
+        "404" in err_lower
+        or "not_found" in err_lower
+        or "is no longer available" in err_lower
+    )
+
+
+def _is_key_auth_rejection(err_lower: str) -> bool:
+    return any(m in err_lower for m in _AUTH_REJECTION_MARKERS)
+
+
+def _extract_suggested_models(err_text: str) -> List[str]:
+    matches = re.findall(
+        r"(?:use|try|switch to)\s+models/(gemini-[a-zA-Z0-9._-]+)",
+        err_text or "",
+        flags=re.IGNORECASE,
+    )
+    seen = set()
+    ordered: List[str] = []
+    for name in matches:
+        clean = name.rstrip(".,;:)'\"")
+        if clean and clean not in seen:
+            seen.add(clean)
+            ordered.append(clean)
+    return ordered
+
+
+def _list_key_flash_models(clean_key: str) -> List[str]:
+    """Queries Developer API models.list() for active generateContent Gemini models available to this key."""
+    try:
+        from google import genai
+    except Exception:
+        return []
+
+    client = genai.Client(
+        api_key=clean_key,
+        vertexai=False,
+        http_options={"timeout": 8000},
+    )
+    candidates: List[tuple[tuple[int, int, int, str], str]] = []
+    try:
+        for model in client.models.list():
+            raw_name = getattr(model, "name", "") or ""
+            short = raw_name.removeprefix("models/").strip()
+            lower = short.lower()
+            if not lower.startswith("gemini-"):
+                continue
+            if any(bad in lower for bad in _EXCLUDED_MODEL_SUBSTRINGS):
+                continue
+            actions = getattr(model, "supported_actions", None)
+            if actions and not any(
+                "generatecontent" in str(a).lower() for a in actions
+            ):
+                continue
+            is_flash = 1 if "flash" in lower else 0
+            is_stable = 0 if ("exp" in lower or "preview" in lower) else 1
+            nums = [int(n) for n in re.findall(r"\d+", lower)[:2]]
+            ver = (nums[0] * 100 + (nums[1] if len(nums) > 1 else 0)) if nums else 0
+            candidates.append(((is_flash, is_stable, ver, short), short))
+    finally:
+        close_fn = getattr(client, "close", None)
+        if callable(close_fn):
+            try:
+                close_fn()
+            except Exception:
+                pass
+
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    return [name for _, name in candidates]
+
+
+async def _collect_fallback_models(
+    clean_key: str,
+    primary_model: str,
+    primary_exc: Exception,
+) -> List[str]:
+    """Builds an ordered deduplicated list of active fallback Developer API models to probe."""
+    suggested = _extract_suggested_models(redact_api_keys(primary_exc))
+    discovered: List[str] = []
+    try:
+        discovered = await asyncio.wait_for(
+            asyncio.to_thread(_list_key_flash_models, clean_key),
+            timeout=10,
+        )
+    except Exception as exc:
+        logger.debug(
+            f"[KeyValidation] Could not list models for fallback: {redact_api_keys(exc)[:180]}"
+        )
+
+    ordered: List[str] = []
+    seen = {primary_model}
+
+    def _add(name: str) -> None:
+        if name and name not in seen:
+            seen.add(name)
+            ordered.append(name)
+
+    for name in suggested:
+        _add(name)
+
+    # Prefer known stable Flash targets confirmed in live catalog first, then any active discovered Flash model
+    if discovered:
+        discovered_set = set(discovered)
+        for name in _DEFAULT_FALLBACK_MODELS:
+            if name in discovered_set:
+                _add(name)
+        for name in discovered:
+            if "flash" in name.lower():
+                _add(name)
+
+    for name in _DEFAULT_FALLBACK_MODELS:
+        _add(name)
+
+    return ordered[:3]
 
 
 async def _invoke_validation_probe(
@@ -136,6 +288,21 @@ async def _invoke_validation_probe(
     )
 
 
+async def _probe_model_resilient(
+    clean_key: str,
+    model_name: str,
+    force_vertex: bool,
+) -> None:
+    """Invokes the probe and automatically retries once without thinking_budget if rejected."""
+    try:
+        await _invoke_validation_probe(clean_key, model_name, True, force_vertex)
+    except Exception as exc:
+        if "thinking" in redact_api_keys(exc).lower():
+            await _invoke_validation_probe(clean_key, model_name, False, force_vertex)
+            return
+        raise
+
+
 def _classify_validation_failure(
     clean_key: str,
     exc: Exception,
@@ -160,28 +327,7 @@ def _classify_validation_failure(
         f"[KeyValidation] Key {hint} rejected (model={settings.LLM_MODEL_NAME}, vertex_supported={supports_vertexai_mode()}): {safe_raw[:340]}"
     )
 
-    if any(
-        m in safe_err
-        for m in (
-            "api_key_invalid",
-            "api key not valid",
-            "api_key",
-            "api key",
-            "expected oauth",
-            "api keys are not supported",
-            "401",
-            "403",
-            "permission_denied",
-            "permission denied",
-            "unauthenticated",
-            "invalid_argument",
-            "invalid argument",
-            "service_disabled",
-            "api_key_service_blocked",
-            "failed_precondition",
-            "location is not supported",
-        )
-    ):
+    if _is_key_auth_rejection(safe_err):
         extra_hint = ""
         if clean_key.startswith("AQ.") and any(
             m in safe_err
@@ -215,6 +361,14 @@ def _classify_validation_failure(
             message=f"{base_msg}{note_part} يمكنك المحاولة مرة أخرى [{short_reason}]",
         )
 
+    if _is_model_not_found_error(safe_err):
+        return KeyValidationItem(
+            key_hint=hint,
+            status="error",
+            is_valid=False,
+            message=f"نموذج الفحص غير متاح حالياً لدى Google أو تم إيقافه.{note_part} [{short_reason}]",
+        )
+
     return KeyValidationItem(
         key_hint=hint,
         status="invalid",
@@ -239,14 +393,13 @@ async def _validate_single_gemini_key(raw_key: str) -> KeyValidationItem:
     last_exc: Optional[Exception] = None
     initial_vertex = is_vertex_express_key(clean_key)
 
-    attempts: List[tuple[str, bool, bool]] = [(model_name, True, initial_vertex)]
+    vertex_modes = [initial_vertex]
+    if clean_key.startswith("AQ.") and supports_vertexai_mode():
+        vertex_modes.append(not initial_vertex)
 
-    idx = 0
-    while idx < len(attempts):
-        probe_model, use_tb, use_vertex = attempts[idx]
-        idx += 1
+    for use_vertex in vertex_modes:
         try:
-            await _invoke_validation_probe(clean_key, probe_model, use_tb, use_vertex)
+            await _probe_model_resilient(clean_key, model_name, use_vertex)
             if clean_key.startswith("AQ."):
                 mark_vertex_express_key(clean_key, use_vertex)
             return KeyValidationItem(
@@ -261,11 +414,6 @@ async def _validate_single_gemini_key(raw_key: str) -> KeyValidationItem:
                 dev_exc = exc
             err_lower = redact_api_keys(exc).lower()
 
-            if use_tb and ("thinking" in err_lower or "thinking_budget" in err_lower):
-                attempts.insert(idx, (probe_model, False, use_vertex))
-                continue
-
-            # If status is 429 quota, no need to probe further modes — the key authenticated cleanly
             status_code, _ = classify_user_key_exception(exc)
             if status_code == 429:
                 if clean_key.startswith("AQ."):
@@ -273,38 +421,29 @@ async def _validate_single_gemini_key(raw_key: str) -> KeyValidationItem:
                 dev_exc = exc
                 break
 
-            # Overload / gateway timeout on Google's side won't be solved by switching to Vertex API
-            if _is_transient_probe_error(exc, err_lower):
+            # Overload / gateway timeout / deprecated model ID won't be resolved by Vertex Express
+            if _is_transient_probe_error(exc, err_lower) or _is_model_not_found_error(err_lower):
                 break
-
-            if (
-                ("not_found" in err_lower or "404" in err_lower)
-                and probe_model != "gemini-2.5-flash"
-                and ("gemini-2.5-flash", use_tb, use_vertex) not in attempts
-            ):
-                attempts.append(("gemini-2.5-flash", use_tb, use_vertex))
-
-            if clean_key.startswith("AQ.") and supports_vertexai_mode():
-                alt_vertex = (probe_model, True, not use_vertex)
-                if alt_vertex not in attempts:
-                    attempts.append(alt_vertex)
 
     # Do not let a secondary Vertex Express probe ("Agent Platform API has not been used")
     # mask the primary Gemini Developer API error when an AI Studio key fails.
     primary_exc = dev_exc or last_exc or RuntimeError("Unknown error")
     extra_note = ""
 
-    # Fallback / diagnostic check on Developer API with gemini-2.5-flash:
-    # - If the primary model failed due to transient 503/504 overload/timeout and gemini-2.5-flash succeeds,
-    #   the key itself is valid and authenticated -> accept it with a clear note.
-    # - If the primary model returned a non-429 rejection, check whether gemini-2.5-flash works to isolate the cause.
-    if dev_exc is not None and model_name != "gemini-2.5-flash":
-        primary_status, _ = classify_user_key_exception(primary_exc)
-        if primary_status != 429:
-            primary_is_transient = _is_transient_probe_error(primary_exc)
+    # Fallback / diagnostic check on Developer API against active Gemini Flash models:
+    # - If primary failed due to 404 model retirement or transient 503/504 overload and an active model succeeds,
+    #   accept the key as valid with a clear explanation naming the verified model.
+    # - If primary rejected with 403/other permission issue, check an active model to isolate key vs model scope.
+    if dev_exc is not None and classify_user_key_exception(primary_exc)[0] != 429:
+        primary_lower = redact_api_keys(primary_exc).lower()
+        primary_is_transient = _is_transient_probe_error(primary_exc, primary_lower)
+        primary_is_404 = _is_model_not_found_error(primary_lower)
+        fallback_models = await _collect_fallback_models(clean_key, model_name, primary_exc)
+
+        for fb_model in fallback_models:
             try:
-                await _invoke_validation_probe(clean_key, "gemini-2.5-flash", True, False)
-                if primary_is_transient:
+                await _probe_model_resilient(clean_key, fb_model, False)
+                if primary_is_transient or primary_is_404:
                     if clean_key.startswith("AQ."):
                         mark_vertex_express_key(clean_key, False)
                     return KeyValidationItem(
@@ -312,14 +451,21 @@ async def _validate_single_gemini_key(raw_key: str) -> KeyValidationItem:
                         status="valid",
                         is_valid=True,
                         message=(
-                            f"المفتاح صالح ويعمل بنجاح (تم التحقق عبر gemini-2.5-flash "
-                            f"بسبب ضغط أو مهلة مؤقتة على {model_name})."
+                            f"المفتاح صالح ويعمل بنجاح (تم التحقق عبر {fb_model} "
+                            f"نظراً لتعذر أو ضغط النموذج الأساسي {model_name})."
                         ),
                     )
-                extra_note = f"(المفتاح نفسه يعمل على gemini-2.5-flash لكن الموديل '{model_name}' مرفوض من حسابك)"
+                extra_note = f"(المفتاح نفسه يعمل على {fb_model} لكن الموديل '{model_name}' مرفوض من حسابك)"
+                break
             except Exception as fallback_exc:
-                if primary_is_transient and not _is_transient_probe_error(fallback_exc):
-                    primary_exc = fallback_exc
+                fb_status, _ = classify_user_key_exception(fallback_exc)
+                if fb_status == 429:
+                    return _classify_validation_failure(clean_key, fallback_exc)
+                fb_lower = redact_api_keys(fallback_exc).lower()
+                if _is_key_auth_rejection(fb_lower):
+                    if primary_is_transient or primary_is_404:
+                        primary_exc = fallback_exc
+                    break
 
     return _classify_validation_failure(clean_key, primary_exc, extra_note=extra_note)
 
