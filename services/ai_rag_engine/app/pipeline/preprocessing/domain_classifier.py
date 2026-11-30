@@ -1,5 +1,6 @@
 import hashlib
 import logging
+import os
 import threading
 from collections import OrderedDict
 from pydantic import BaseModel, Field
@@ -8,14 +9,16 @@ from typing import Any, Literal, Optional
 from services.ai_rag_engine.app.config.settings import settings
 from services.ai_rag_engine.app.config.key_manager import (
     UserApiKeyError,
+    call_with_aq_vertex_fallback,
     classify_user_key_exception,
     gemini_key_manager,
     get_gemini_backend_kwargs,
+    invoke_sync_with_timeout,
+    is_model_not_found_error,
+    is_transient_gemini_error,
     is_using_user_keys,
     is_vertex_express_key,
-    mark_vertex_express_key,
     redact_api_keys,
-    supports_vertexai_mode,
 )
 from langchain_google_genai import ChatGoogleGenerativeAI, HarmCategory, HarmBlockThreshold
 from langchain_core.messages import SystemMessage, HumanMessage
@@ -182,7 +185,7 @@ class ZadIntentClassifier:
                 llm = ChatGoogleGenerativeAI(
                     model=settings.LLM_MODEL_NAME,
                     google_api_key=key,
-                    max_retries=1,
+                    max_retries=0,
                     request_timeout=15,
                     safety_settings={
                         HarmCategory.HARM_CATEGORY_HARASSMENT: HarmBlockThreshold.BLOCK_NONE,
@@ -190,12 +193,13 @@ class ZadIntentClassifier:
                         HarmCategory.HARM_CATEGORY_SEXUALLY_EXPLICIT: HarmBlockThreshold.BLOCK_NONE,
                         HarmCategory.HARM_CATEGORY_DANGEROUS_CONTENT: HarmBlockThreshold.BLOCK_NONE,
                     },
-                    **extra_kwargs
+                    **extra_kwargs,
+                    **get_gemini_backend_kwargs(key),
                 )
                 # Initialize Structured Output ONCE per key!
                 self.models.append(llm.with_structured_output(ZadClassificationResult))
             except Exception as e:
-                logger.warning(f"[ZadClassifier] Failed to initialize model for key: {e}")
+                logger.warning(f"[ZadClassifier] Failed to initialize model for key: {redact_api_keys(e)}")
 
     def _get_next_model_index(self) -> int:
         """Thread-safe round-robin index generator."""
@@ -226,7 +230,7 @@ class ZadIntentClassifier:
         llm = ChatGoogleGenerativeAI(
             model=model_name,
             google_api_key=api_key,
-            max_retries=1,
+            max_retries=0,
             request_timeout=15,
             safety_settings={
                 HarmCategory.HARM_CATEGORY_HARASSMENT: HarmBlockThreshold.BLOCK_NONE,
@@ -265,22 +269,19 @@ class ZadIntentClassifier:
             last_exc: Optional[Exception] = None
             for i, key in enumerate(user_keys):
                 try:
-                    model = self._get_user_structured_model(key)
-                    result: ZadClassificationResult = await model.ainvoke(messages)
+                    result: ZadClassificationResult = await call_with_aq_vertex_fallback(
+                        lambda bk: self._get_user_structured_model(
+                            key,
+                            force_vertex=bool(bk.get("vertexai")) if "vertexai" in bk else None,
+                        ),
+                        lambda model: invoke_sync_with_timeout(model.invoke, messages, timeout=18.0),
+                        key,
+                    )
                     return self._finalize_result(result)
                 except Exception as e:
                     last_exc = e
-                    status_code, _ = classify_user_key_exception(e)
-                    if status_code != 429 and key.startswith("AQ.") and supports_vertexai_mode() and not is_vertex_express_key(key):
-                        try:
-                            vertex_model = self._get_user_structured_model(key, force_vertex=True)
-                            result = await vertex_model.ainvoke(messages)
-                            mark_vertex_express_key(key, True)
-                            return self._finalize_result(result)
-                        except Exception as ve:
-                            last_exc = ve
-                    logger.debug(
-                        f"[ZadClassifier] User key attempt #{i+1} failed: {redact_api_keys(last_exc)}"
+                    logger.warning(
+                        f"[ZadClassifier] User key attempt #{i+1} failed: {redact_api_keys(e)[:220]}"
                     )
                     continue
 
@@ -290,18 +291,28 @@ class ZadIntentClassifier:
 
         if self.models:
             start_idx = self._get_next_model_index()
+            transient_failures = 0
 
             for i in range(len(self.models)):
                 current_idx = (start_idx + i) % len(self.models)
                 model = self.models[current_idx]
 
                 try:
-                    result: ZadClassificationResult = await model.ainvoke(messages)
+                    result: ZadClassificationResult = await invoke_sync_with_timeout(
+                        model.invoke, messages, timeout=18.0
+                    )
                     return self._finalize_result(result)
                 except Exception as e:
-                    logger.debug(
-                        f"[ZadClassifier] Key index {current_idx} failed (Attempt {i+1}): {redact_api_keys(e)}"
+                    logger.warning(
+                        f"[ZadClassifier] Key index {current_idx} failed (Attempt {i+1}): {redact_api_keys(e)[:220]}"
                     )
+                    if is_transient_gemini_error(e) or is_model_not_found_error(e):
+                        transient_failures += 1
+                        if transient_failures >= 2 and i + 1 < len(self.models):
+                            logger.warning(
+                                "[ZadClassifier] Multiple transient Gemini failures; falling back early."
+                            )
+                            break
                     continue
 
         # ── Groq Fallback ───────────────────────────────────────────────────
@@ -314,7 +325,9 @@ class ZadIntentClassifier:
                     temperature=0.0,
                 )
                 structured_groq = groq_llm.with_structured_output(ZadClassificationResult)
-                result = await structured_groq.ainvoke(messages)
+                result = await invoke_sync_with_timeout(
+                    structured_groq.invoke, messages, timeout=15.0
+                )
                 return self._finalize_result(result)
             except Exception as groq_err:
                 logger.warning(f"[ZadClassifier] Groq fallback failed: {groq_err}")

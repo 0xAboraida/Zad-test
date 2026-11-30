@@ -15,6 +15,7 @@ Why a Key Manager?
     across all incoming user requests, effectively bypassing rate limits.
 """
 
+import asyncio
 import hashlib
 import re
 import threading
@@ -28,6 +29,61 @@ _VERTEX_CACHE_LOCK = threading.Lock()
 _VERTEX_EXPRESS_KEYS: "OrderedDict[str, bool]" = OrderedDict()
 _VERTEX_CACHE_MAX = 256
 _VERTEX_FIELD_SUPPORTED: Optional[bool] = None
+
+QUOTA_MARKERS = (
+    "429",
+    "resource_exhausted",
+    "resource exhausted",
+    "quota",
+    "rate limit",
+    "ratelimit",
+    "too many requests",
+)
+
+TRANSIENT_GEMINI_MARKERS = (
+    "timed out",
+    "timeout",
+    "deadline_exceeded",
+    "deadline expired",
+    "connecterror",
+    "connection",
+    "ssl",
+    "dns",
+    "nameresolution",
+    "unreachable",
+    "reset by peer",
+    "502",
+    "503",
+    "504",
+    "unavailable",
+    "high demand",
+)
+
+MODEL_NOT_FOUND_MARKERS = (
+    "404",
+    "not_found",
+    "is no longer available",
+)
+
+AUTH_REJECTION_MARKERS = (
+    "api_key_invalid",
+    "api key not valid",
+    "api_key",
+    "api key",
+    "expected oauth",
+    "api keys are not supported",
+    "401",
+    "403",
+    "permission_denied",
+    "permission denied",
+    "unauthenticated",
+    "invalid_argument",
+    "invalid argument",
+    "service_disabled",
+    "api_key_service_blocked",
+    "failed_precondition",
+    "location is not supported",
+)
 
 
 def supports_vertexai_mode() -> bool:
@@ -74,23 +130,62 @@ def get_gemini_backend_kwargs(api_key: str, force_vertex: Optional[bool] = None)
     return {}
 
 
+def is_transient_gemini_error(
+    exc: Optional[BaseException], safe_err_lower: Optional[str] = None
+) -> bool:
+    """Returns True for Google overload, gateway timeout, or network transport failures."""
+    if isinstance(exc, (TimeoutError, asyncio.TimeoutError)):
+        return True
+    err_lower = safe_err_lower if safe_err_lower is not None else redact_api_keys(exc).lower()
+    return any(marker in err_lower for marker in TRANSIENT_GEMINI_MARKERS)
+
+
+def is_model_not_found_error(
+    exc: Optional[BaseException], safe_err_lower: Optional[str] = None
+) -> bool:
+    """Returns True when the configured Gemini model ID is unavailable or retired."""
+    err_lower = safe_err_lower if safe_err_lower is not None else redact_api_keys(exc).lower()
+    return any(marker in err_lower for marker in MODEL_NOT_FOUND_MARKERS)
+
+
+def is_key_auth_rejection(
+    exc: Optional[BaseException], safe_err_lower: Optional[str] = None
+) -> bool:
+    """Returns True when Google rejected the key credentials or API permissions."""
+    err_lower = safe_err_lower if safe_err_lower is not None else redact_api_keys(exc).lower()
+    return any(marker in err_lower for marker in AUTH_REJECTION_MARKERS)
+
+
+async def invoke_sync_with_timeout(fn, *args, timeout: float = 18.0, **kwargs):
+    """Runs a sync LLM call in a worker thread with a hard asyncio timeout to avoid
+    google-genai's unawaited aiohttp ClientResponse.json warnings."""
+    return await asyncio.wait_for(
+        asyncio.to_thread(fn, *args, **kwargs),
+        timeout=timeout,
+    )
+
+
 async def call_with_aq_vertex_fallback(build_fn, invoke_fn, api_key: str):
-    """Runs an async Gemini call, retrying once via Vertex Express if an AQ. key rejects Developer API."""
+    """Runs an async Gemini call, retrying once via Vertex Express only on auth/routing
+    rejection (401) for AQ. keys, preserving the primary error if Vertex also fails."""
     try:
         client = build_fn(get_gemini_backend_kwargs(api_key))
         return await invoke_fn(client)
     except Exception as exc:
         status_code, _ = classify_user_key_exception(exc)
         if (
-            status_code != 429
+            status_code == 401
             and api_key.startswith("AQ.")
             and supports_vertexai_mode()
             and not is_vertex_express_key(api_key)
         ):
-            vertex_client = build_fn(get_gemini_backend_kwargs(api_key, force_vertex=True))
-            result = await invoke_fn(vertex_client)
-            mark_vertex_express_key(api_key, True)
-            return result
+            try:
+                vertex_client = build_fn(get_gemini_backend_kwargs(api_key, force_vertex=True))
+                result = await invoke_fn(vertex_client)
+                mark_vertex_express_key(api_key, True)
+                return result
+            except Exception:
+                raise exc
         raise
 
 
@@ -127,8 +222,8 @@ class UserApiKeyError(Exception):
         super().__init__(self.message)
 
 
-def classify_user_key_exception(exc: Optional[Exception]) -> Tuple[int, str]:
-    """Maps a Gemini failure into an HTTP status code (401 or 429) and safe Arabic guidance."""
+def classify_user_key_exception(exc: Optional[BaseException]) -> Tuple[int, str]:
+    """Maps a Gemini failure into an HTTP status code (401, 429, or 503) and safe Arabic guidance."""
     if exc is None:
         return (
             401,
@@ -136,19 +231,22 @@ def classify_user_key_exception(exc: Optional[Exception]) -> Tuple[int, str]:
         )
 
     safe_err = redact_api_keys(exc).lower()
-    quota_markers = (
-        "429",
-        "resource_exhausted",
-        "resource exhausted",
-        "quota",
-        "rate limit",
-        "ratelimit",
-        "too many requests",
-    )
-    if any(marker in safe_err for marker in quota_markers):
+    if any(marker in safe_err for marker in QUOTA_MARKERS):
         return (
             429,
             "نفدت الحصة المجانية أو تم تجاوز حد الطلبات لمفاتيح Gemini الخاصة بك حالياً. يمكنك إضافة مفتاح آخر أو التبديل مؤقتاً إلى مفاتيح المنصة.",
+        )
+
+    if is_transient_gemini_error(exc, safe_err) and not is_key_auth_rejection(exc, safe_err):
+        return (
+            503,
+            "تواجه خوادم Google Gemini ضغطاً أو بطئاً مؤقتاً حالياً (وليس خللاً في مفتاح Gemini الخاص بك). يمكنك إعادة المحاولة أو التبديل مؤقتاً إلى مفاتيح المنصة.",
+        )
+
+    if is_model_not_found_error(exc, safe_err):
+        return (
+            503,
+            "نموذج Gemini المستخدم غير متاح حالياً لدى Google (وليس خللاً في مفتاح Gemini الخاص بك). يمكنك المحاولة مرة أخرى أو التبديل مؤقتاً إلى مفاتيح المنصة.",
         )
 
     return (

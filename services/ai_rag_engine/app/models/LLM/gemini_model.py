@@ -1,4 +1,4 @@
-from typing import AsyncGenerator
+from typing import AsyncGenerator, Optional
 from langchain_google_genai import ChatGoogleGenerativeAI
 from services.ai_rag_engine.app.config.settings import settings
 from services.ai_rag_engine.app.config.key_manager import get_gemini_backend_kwargs
@@ -8,13 +8,13 @@ class GeminiLLMModel(LLMModel):
     """
     Implementation of LLMModel for Google Gemini using Langchain.
     """
-    def __init__(self, api_key: str):
+    def __init__(self, api_key: str, force_vertex: Optional[bool] = None):
         super().__init__()
         from langchain_google_genai import HarmCategory, HarmBlockThreshold
         extra_kwargs = {}
         if "lite" not in settings.LLM_MODEL_NAME.lower():
             extra_kwargs["thinking_budget"] = 0
-        extra_kwargs.update(get_gemini_backend_kwargs(api_key))
+        extra_kwargs.update(get_gemini_backend_kwargs(api_key, force_vertex=force_vertex))
 
         self._client = ChatGoogleGenerativeAI(
             model=settings.LLM_MODEL_NAME,
@@ -89,15 +89,19 @@ class GeminiLLMModel(LLMModel):
 
         loop = asyncio.get_running_loop()
         executor = ThreadPoolExecutor(max_workers=1)
-        # Start the synchronous stream in a background thread
-        future = loop.run_in_executor(executor, run_stream)
+        try:
+            # Start the synchronous stream in a background thread
+            future = loop.run_in_executor(executor, run_stream)
 
-        # Yield from the queue asynchronously
-        while True:
-            # We use run_in_executor to avoid blocking the event loop while waiting for the queue
-            item = await loop.run_in_executor(None, q.get)
-            if item is sentinel:
-                break
-            if isinstance(item, Exception):
-                raise item
-            yield item
+            # Yield from the queue asynchronously
+            while True:
+                # We use run_in_executor to avoid blocking the event loop while waiting for the queue
+                item = await loop.run_in_executor(None, q.get)
+                if item is sentinel:
+                    break
+                if isinstance(item, Exception):
+                    raise item
+                yield item
+            await future
+        finally:
+            executor.shutdown(wait=False)

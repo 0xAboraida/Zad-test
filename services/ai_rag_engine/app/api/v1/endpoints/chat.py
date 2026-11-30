@@ -30,6 +30,9 @@ from services.ai_rag_engine.app.config.key_manager import (
     classify_user_key_exception,
     gemini_key_manager,
     get_gemini_backend_kwargs,
+    is_key_auth_rejection,
+    is_model_not_found_error,
+    is_transient_gemini_error,
     is_using_user_keys,
     is_vertex_express_key,
     mark_vertex_express_key,
@@ -94,66 +97,19 @@ _EXCLUDED_MODEL_SUBSTRINGS = (
     "aqa",
 )
 
-_TRANSIENT_PROBE_MARKERS = (
-    "timed out",
-    "timeout",
-    "deadline_exceeded",
-    "connecterror",
-    "connection",
-    "ssl",
-    "dns",
-    "nameresolution",
-    "unreachable",
-    "reset by peer",
-    "502",
-    "503",
-    "504",
-    "unavailable",
-    "high demand",
-)
-
-_AUTH_REJECTION_MARKERS = (
-    "api_key_invalid",
-    "api key not valid",
-    "api_key",
-    "api key",
-    "expected oauth",
-    "api keys are not supported",
-    "401",
-    "403",
-    "permission_denied",
-    "permission denied",
-    "unauthenticated",
-    "invalid_argument",
-    "invalid argument",
-    "service_disabled",
-    "api_key_service_blocked",
-    "failed_precondition",
-    "location is not supported",
-)
-
 
 def _is_transient_probe_error(
     exc: Exception, safe_err_lower: Optional[str] = None
 ) -> bool:
-    err_lower = (
-        safe_err_lower if safe_err_lower is not None else redact_api_keys(exc).lower()
-    )
-    return isinstance(exc, (TimeoutError, asyncio.TimeoutError)) or any(
-        m in err_lower for m in _TRANSIENT_PROBE_MARKERS
-    )
+    return is_transient_gemini_error(exc, safe_err_lower)
 
 
 def _is_model_not_found_error(err_lower: str) -> bool:
-    return (
-        "404" in err_lower
-        or "not_found" in err_lower
-        or "is no longer available" in err_lower
-    )
+    return is_model_not_found_error(None, err_lower)
 
 
 def _is_key_auth_rejection(err_lower: str) -> bool:
-    return any(m in err_lower for m in _AUTH_REJECTION_MARKERS)
+    return is_key_auth_rejection(None, err_lower)
 
 
 def _extract_suggested_models(err_text: str) -> List[str]:

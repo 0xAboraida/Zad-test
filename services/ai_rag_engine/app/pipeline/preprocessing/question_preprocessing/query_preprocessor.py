@@ -124,6 +124,9 @@ class QueryPreprocessor:
             call_with_aq_vertex_fallback,
             classify_user_key_exception,
             gemini_key_manager,
+            invoke_sync_with_timeout,
+            is_model_not_found_error,
+            is_transient_gemini_error,
             is_using_user_keys,
             redact_api_keys,
         )
@@ -151,16 +154,17 @@ class QueryPreprocessor:
             base_extra_kwargs["thinking_budget"] = 0
 
         last_gemini_exc: Optional[Exception] = None
+        transient_failures = 0
         for attempt, key in enumerate(valid_keys):
             try:
                 logger.info(
                     f"[Preprocessor] Extraction via Gemini (Attempt {attempt+1}/{len(valid_keys)})"
                 )
                 raw_result = await call_with_aq_vertex_fallback(
-                    lambda bk: ChatGoogleGenerativeAI(
+                    lambda bk, k=key: ChatGoogleGenerativeAI(
                         model=settings.LLM_MODEL_NAME,
-                        google_api_key=key,
-                        max_retries=1,
+                        google_api_key=k,
+                        max_retries=0,
                         request_timeout=15,
                         safety_settings={
                             HarmCategory.HARM_CATEGORY_HARASSMENT: HarmBlockThreshold.BLOCK_NONE,
@@ -172,7 +176,9 @@ class QueryPreprocessor:
                         **base_extra_kwargs,
                         **bk,
                     ).with_structured_output(DynamicSchema),
-                    lambda structured: structured.ainvoke(formatted_prompt),
+                    lambda structured: invoke_sync_with_timeout(
+                        structured.invoke, formatted_prompt, timeout=18.0
+                    ),
                     key,
                 )
                 result = self._post_process_result(raw_result, domain)
@@ -185,8 +191,15 @@ class QueryPreprocessor:
                 last_gemini_exc = e
                 err_str = redact_api_keys(e)
                 logger.warning(
-                    f"[Preprocessor] Gemini attempt {attempt+1} failed: {err_str[:120]}..."
+                    f"[Preprocessor] Gemini attempt {attempt+1} failed: {err_str[:160]}"
                 )
+                if not byok_active and (is_transient_gemini_error(e) or is_model_not_found_error(e)):
+                    transient_failures += 1
+                    if transient_failures >= 2 and attempt + 1 < len(valid_keys):
+                        logger.warning(
+                            "[Preprocessor] Multiple transient Gemini failures; switching early to Groq fallback."
+                        )
+                        break
                 continue
 
         if byok_active:

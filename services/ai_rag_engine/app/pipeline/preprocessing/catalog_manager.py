@@ -163,6 +163,9 @@ class CatalogManager:
             call_with_aq_vertex_fallback,
             classify_user_key_exception,
             gemini_key_manager,
+            invoke_sync_with_timeout,
+            is_model_not_found_error,
+            is_transient_gemini_error,
             is_using_user_keys,
             redact_api_keys,
         )
@@ -181,14 +184,15 @@ class CatalogManager:
             base_extra_kwargs["thinking_budget"] = 0
 
         last_gemini_exc: Optional[Exception] = None
+        transient_failures = 0
         for attempt, key in enumerate(valid_keys):
             try:
                 logger.info(f"[CatalogManager] Answering via Gemini (Attempt {attempt+1}/{len(valid_keys)})...")
                 response = await call_with_aq_vertex_fallback(
-                    lambda bk: ChatGoogleGenerativeAI(
+                    lambda bk, k=key: ChatGoogleGenerativeAI(
                         model=settings.LLM_MODEL_NAME,
-                        google_api_key=key,
-                        max_retries=1,
+                        google_api_key=k,
+                        max_retries=0,
                         request_timeout=15,
                         safety_settings={
                             HarmCategory.HARM_CATEGORY_HARASSMENT: HarmBlockThreshold.BLOCK_NONE,
@@ -200,14 +204,19 @@ class CatalogManager:
                         **base_extra_kwargs,
                         **bk,
                     ),
-                    lambda client: client.ainvoke(messages),
+                    lambda client: invoke_sync_with_timeout(client.invoke, messages, timeout=18.0),
                     key,
                 )
                 logger.info("[CatalogManager] Answer successfully generated via Gemini.")
                 return _extract_text_content(response.content)
             except Exception as e:
                 last_gemini_exc = e
-                logger.warning(f"[CatalogManager] Gemini attempt {attempt+1} failed: {redact_api_keys(e)}")
+                logger.warning(f"[CatalogManager] Gemini attempt {attempt+1} failed: {redact_api_keys(e)[:180]}")
+                if not byok_active and (is_transient_gemini_error(e) or is_model_not_found_error(e)):
+                    transient_failures += 1
+                    if transient_failures >= 2 and attempt + 1 < len(valid_keys):
+                        logger.warning("[CatalogManager] Multiple transient Gemini failures; switching early to Groq.")
+                        break
                 continue
 
         if byok_active:
