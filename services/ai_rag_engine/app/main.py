@@ -115,8 +115,8 @@ app.include_router(api_router, prefix="/api")
 app.include_router(turath_rag_router)
 
 
-@app.get("/", tags=["health"])
-@app.get("/health", tags=["health"])
+@app.api_route("/", methods=["GET", "HEAD"], tags=["health"])
+@app.api_route("/health", methods=["GET", "HEAD"], tags=["health"])
 def health_check():
     return {
         "status": "healthy",
