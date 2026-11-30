@@ -173,6 +173,324 @@ class PipelineOrchestrator:
             logger.error(f"[Orchestrator] Turath retrieval error: {e}", exc_info=True)
             raise
 
+    @staticmethod
+    def _build_direct_intent_message(classification: Any) -> str:
+        direct_msg = getattr(classification, "direct_response", None)
+        if direct_msg:
+            return direct_msg
+        if classification.intent == "GREETING":
+            return "أهلاً بك وسهلاً في منصة زاد للعلوم الشرعية. كيف يمكنني مساعدتك في مسائلك وبحوثك العلمية اليوم؟"
+        if classification.intent == "APP_CAPABILITIES":
+            return "أنا 'زاد'، مساعد ذكي متخصص في العلوم الشرعية الإسلامية، أعتمد على أمهات كتب التراث المعتمدة في الفقه، والعقيدة، والتفسير، والحديث، والسيرة، وتاريخ المسلمين وعلوم العربية، وأوثق إجاباتي من مصادرها الأصلية."
+        if classification.intent == "OUT_OF_SCOPE":
+            return "أعتذر منك، أنا مساعد متخصص حصراً في العلوم الشرعية والتراث الإسلامي، ولا أستطيع الإجابة عن الموضوعات العامة أو التقنية والدنيوية الخارجة عن هذا التخصص."
+        return "سؤالك غير واضح أو تنقصه بعض التفاصيل. أرجو منك توضيح مسألتك أو ذكر مزيد من التفاصيل لأتمكن من إفادتك بدقة."
+
+    @staticmethod
+    def _extract_book_titles(parents: List[Any]) -> List[str]:
+        seen: set[str] = set()
+        titles: List[str] = []
+        for p in parents or []:
+            meta = getattr(p, "metadata", None) or {}
+            title = (meta.get("book_title") or "").strip()
+            if title and title != "N/A" and title not in seen:
+                seen.add(title)
+                titles.append(title)
+        return titles
+
+    @staticmethod
+    def _build_context_items(parents: List[Any], engine_used: str) -> List[Dict[str, Any]]:
+        return [
+            {
+                "parent_id": getattr(p, "parent_id", ""),
+                "book_title": (getattr(p, "metadata", None) or {}).get("book_title", "غير محدد"),
+                "author": (getattr(p, "metadata", None) or {}).get("author", "غير محدد"),
+                "chapter_title": (getattr(p, "metadata", None) or {}).get("chapter_title", ""),
+                "hierarchy": (getattr(p, "metadata", None) or {}).get("hierarchy", []),
+                "start_page": (getattr(p, "metadata", None) or {}).get("start_page", 1),
+                "end_page": (getattr(p, "metadata", None) or {}).get("end_page", 1),
+                "source_url": (getattr(p, "metadata", None) or {}).get("source_url", ""),
+                "score": round(float(getattr(p, "best_child_score", 0.0)), 4),
+                "engine": (getattr(p, "metadata", None) or {}).get("engine", engine_used),
+                "content": getattr(p, "content", ""),
+            }
+            for p in (parents or [])
+        ]
+
+    async def _run_retrieval_by_mode(
+        self,
+        search_queries: List[str],
+        domain: str,
+        global_madhhab: Optional[str],
+        multi_filters: List[Dict[str, Any]],
+        preferred_engine: Optional[str] = None,
+    ) -> Tuple[List[Any], str]:
+        active_mode = (preferred_engine or engine_manager.get_mode()).lower().strip()
+        if active_mode == "turath":
+            logger.info(f"{ORCH_TAG} [STEP 5] ⚡ TURATH STATELESS RETRIEVAL (0% Mongo)")
+            parents = await self._retrieve_via_turath(
+                queries=search_queries, domain=domain, madhhab=global_madhhab, multi_filters=multi_filters
+            )
+            return parents, "turath"
+
+        if active_mode == "mongo":
+            logger.info(f"{ORCH_TAG} [STEP 5] 🍃 MONGO HYBRID RETRIEVAL")
+            parents = await self.retrieval_service.retrieve_multi(
+                queries=search_queries,
+                domain=domain,
+                madhhab=global_madhhab,
+                custom_filters=None,
+                multi_filters=multi_filters,
+            )
+            return parents, "mongo"
+
+        logger.info(f"{ORCH_TAG} [STEP 5] 🛡️ AUTO-ROUTER RETRIEVAL (Primary: Turath, Fallback: Mongo)")
+        try:
+            parents = await self._retrieve_via_turath(
+                queries=search_queries, domain=domain, madhhab=global_madhhab, multi_filters=multi_filters
+            )
+            if not parents:
+                logger.warning(f"{ORCH_TAG} [Auto-Router] Turath returned 0 results. Triggering automatic Fallback to Mongo!")
+                parents = await self.retrieval_service.retrieve_multi(
+                    queries=search_queries,
+                    domain=domain,
+                    madhhab=global_madhhab,
+                    custom_filters=None,
+                    multi_filters=multi_filters,
+                )
+                return parents, "mongo (fallback)"
+            return parents, "turath"
+        except Exception as err:
+            logger.warning(f"{ORCH_TAG} [Auto-Router] Turath error ({err}). Triggering automatic Fallback to Mongo!")
+            parents = await self.retrieval_service.retrieve_multi(
+                queries=search_queries,
+                domain=domain,
+                madhhab=global_madhhab,
+                custom_filters=None,
+                multi_filters=multi_filters,
+            )
+            return parents, "mongo (fallback)"
+
+    async def _build_search_plan(
+        self,
+        query: str,
+        domain: str,
+        chat_history: Optional[str],
+        classification: Any,
+        session_id: Optional[Union[int, str]],
+        response_mode: str,
+    ) -> Tuple[Optional[dict], List[str], List[Dict[str, Any]], Optional[str]]:
+        has_explicit_filters = getattr(classification, "has_filters", False)
+        if not has_explicit_filters:
+            logger.info(f"{ORCH_TAG} [STEP 2] FAST PATH ⚡: No explicit filters requested (has_filters=False).")
+            rewritten_sq = classification.search_query if classification.search_query else query
+            logger.info(f"      {PREP_TAG} Classical Search Query: '{rewritten_sq}'")
+            logger.info(f"      {PREP_TAG} Bypassed LLM 2 preprocessing (~3.5s saved).")
+            logger.info("-" * 70)
+            return None, [rewritten_sq], [{}], getattr(classification, "raw_madhhab_mention", None)
+
+        logger.info(f"{ORCH_TAG} [STEP 2] QUERY REWRITING & METADATA EXTRACTION (Gemini)")
+        prep_start_time = time.time()
+        logger.info(f"      {PREP_TAG} Explicit filters detected. Analyzing user query with Catalog Schema: '{query}'")
+        preprocessing_result = await self.preprocessor.process_query(
+            user_input=query, chat_history=chat_history, domain=domain
+        )
+        prep_time = time.time() - prep_start_time
+        logger.info(f"      {PREP_TAG} Total distinct questions detected: {preprocessing_result.total_questions}")
+        logger.info(f"      {TIMER_TAG} Query Classification Phase took {prep_time:.2f}s")
+        logger.info("-" * 70)
+
+        logger.info(f"{ORCH_TAG} [STEP 3] GUARDRAILS & ROUTING")
+        unsafe_questions = [q for q in preprocessing_result.questions if not q.is_safe]
+        if unsafe_questions:
+            logger.warning("      [Guardrail] Rejected query: flagged as unsafe or out-of-domain.")
+            dynamic_rejection = getattr(unsafe_questions[0], "rejection_message", None)
+            apology_msg = dynamic_rejection or (
+                "أعتذر، أنا زاد، مساعد متخصص في العلوم الشرعية والعلوم المرتبطة بها، ولذلك لا أستطيع الإجابة عن الأسئلة الخارجة عن نطاق تخصصي.\n\n"
+                "يمكنني مساعدتك في المجالات التالية:\n\n"
+                "• الفقه\n"
+                "• العقيدة\n"
+                "• السيرة النبوية\n"
+                "• الحديث وعلومه\n"
+                "• التفسير\n"
+                "• علوم القرآن\n"
+                "• علوم اللغة العربية\n"
+                "• التاريخ الإسلامي\n\n"
+                "إذا كان لديك سؤال في أحد هذه المجالات، فسأسعى إلى تقديم إجابة دقيقة مستنداً إلي أمهات الكتب."
+            )
+            if session_id:
+                await memory_service.add_interaction(session_id, query, apology_msg)
+            return {"answer": apology_msg, "citations": {}, "domain": domain, "response_mode": response_mode}, [], [], None
+
+        ambiguous_questions = [q for q in preprocessing_result.questions if q.is_ambiguous]
+        if ambiguous_questions:
+            logger.warning("      [Guardrail] Rejected query: flagged as ambiguous.")
+            clarification_msg = ambiguous_questions[0].clarification_message or "عذراً، سؤالك غير واضح. هل يمكنك تحديد ما تقصده بدقة؟"
+            if session_id:
+                await memory_service.add_interaction(session_id, query, clarification_msg)
+            return {"answer": clarification_msg, "citations": {}, "domain": domain, "response_mode": response_mode}, [], [], None
+
+        search_queries: List[str] = []
+        multi_filters: List[Dict[str, Any]] = []
+        global_madhhab: Optional[str] = None
+        for q in preprocessing_result.questions:
+            sq = q.search_query if q.search_query else query
+            search_queries.append(sq)
+            q_filters: Dict[str, Any] = {}
+            if q.metadata:
+                if q.metadata.madhhab and not global_madhhab:
+                    global_madhhab = q.metadata.madhhab
+                if q.metadata.author:
+                    q_filters["metadata.author"] = q.metadata.author
+                if q.metadata.source_book:
+                    q_filters["metadata.book_title"] = q.metadata.source_book
+            multi_filters.append(q_filters)
+
+        if not search_queries:
+            search_queries = [query]
+            multi_filters = [{}]
+
+        return None, search_queries, multi_filters, global_madhhab
+
+    async def generate_chat_stream(
+        self,
+        query: str,
+        domain: str,
+        session_id: Optional[Union[int, str]] = None,
+        response_mode: str = "student",
+        preferred_engine: Optional[str] = None,
+    ) -> AsyncGenerator[dict, None]:
+        """Streams real-time pipeline stages, retrieved source book titles, and LLM tokens."""
+        global_start_time = time.time()
+        try:
+            yield {"event": "stage", "step": "classify", "label": "جاري فهم السؤال وتحديد المجال الشرعي…"}
+            chat_history = await memory_service.get_history(session_id)
+            classification = await self.classifier.classify_query(query=query, chat_history=chat_history)
+
+            if classification.intent in ["GREETING", "APP_CAPABILITIES", "CATALOG_INQUIRY", "OUT_OF_SCOPE", "AMBIGUOUS"]:
+                yield {"event": "stage", "step": "direct", "label": "جاري إعداد الرد المباشر…"}
+                if classification.intent == "CATALOG_INQUIRY":
+                    from services.ai_rag_engine.app.pipeline.preprocessing.catalog_manager import catalog_manager
+                    direct_msg = await catalog_manager.answer_inquiry(query=query, chat_history=chat_history)
+                else:
+                    direct_msg = self._build_direct_intent_message(classification)
+                if session_id:
+                    await memory_service.add_interaction(session_id, query, direct_msg)
+                yield {
+                    "event": "complete",
+                    "data": {
+                        "answer": direct_msg,
+                        "citations": {},
+                        "domain": classification.domain or domain,
+                        "response_mode": response_mode,
+                        "intent": classification.intent,
+                    },
+                }
+                return
+
+            if classification.domain:
+                domain = classification.domain
+            elif domain == "auto":
+                domain = "الحديث"
+
+            if getattr(classification, "has_filters", False):
+                yield {
+                    "event": "stage",
+                    "step": "preprocess",
+                    "domain": domain,
+                    "label": f"المجال: {domain} — جاري تحليل الكتب والمصادر المحددة…",
+                }
+
+            early_resp, search_queries, multi_filters, global_madhhab = await self._build_search_plan(
+                query=query,
+                domain=domain,
+                chat_history=chat_history,
+                classification=classification,
+                session_id=session_id,
+                response_mode=response_mode,
+            )
+            if early_resp is not None:
+                yield {"event": "complete", "data": early_resp}
+                return
+
+            yield {
+                "event": "stage",
+                "step": "retrieve",
+                "domain": domain,
+                "label": f"المجال: {domain} — جاري البحث في أمهات كتب التراث…",
+            }
+
+            parents, engine_used = await self._run_retrieval_by_mode(
+                search_queries=search_queries,
+                domain=domain,
+                global_madhhab=global_madhhab,
+                multi_filters=multi_filters,
+                preferred_engine=preferred_engine,
+            )
+
+            if not parents:
+                apology_msg = "عذراً، لم أتمكن من العثور على معلومات دقيقة في المصادر والكتب المعتمدة لدي للإجابة على هذا السؤال."
+                if session_id:
+                    await memory_service.add_interaction(session_id, query, apology_msg)
+                yield {
+                    "event": "complete",
+                    "data": {
+                        "answer": apology_msg,
+                        "citations": {},
+                        "domain": domain,
+                        "response_mode": response_mode,
+                        "context": [],
+                    },
+                }
+                return
+
+            books = self._extract_book_titles(parents)
+            yield {
+                "event": "sources",
+                "domain": domain,
+                "count": len(parents),
+                "books": books[:6],
+                "label": f"تم استرجاع {len(parents)} مراجع — جاري صياغة الإجابة وتوثيق الأدلة…",
+            }
+
+            explicit_queries_for_llm = "\n".join([f"- {q}" for q in search_queries])
+            combined_query = (
+                f"سؤال المستخدم الأصلي:\n{query}\n\n"
+                f"محاور البحث التي تم استخراجها:\n{explicit_queries_for_llm}"
+            )
+
+            async for llm_ev in self.llm_service.astream_response(
+                query=combined_query,
+                domain=domain,
+                parents=parents,
+                chat_history=chat_history,
+                response_mode=response_mode,
+            ):
+                if llm_ev.get("event") == "complete":
+                    response_data = llm_ev["data"]
+                    if session_id:
+                        await memory_service.add_interaction(session_id, query, response_data.get("answer", ""))
+                    if isinstance(response_data, dict):
+                        response_data["engine_used"] = engine_used
+                        if settings.RETURN_CONTEXT_CHUNKS:
+                            response_data["context"] = self._build_context_items(parents, engine_used)
+                    logger.info(
+                        f"{ORCH_TAG} [STREAM TOTAL TIME] Pipeline completed in {time.time() - global_start_time:.2f}s"
+                    )
+                    yield {"event": "complete", "data": response_data}
+                else:
+                    yield llm_ev
+
+        except UserApiKeyError:
+            raise
+        except Exception as e:
+            logger.error(f"[Orchestrator] Stream error: {redact_api_keys(e)}", exc_info=True)
+            yield {
+                "event": "error",
+                "status_code": 500,
+                "message": "حدث خطأ غير متوقع في معالجة طلبك.",
+            }
+
     async def generate_chat_response(
         self, query: str, domain: str, session_id: Optional[Union[int, str]] = None, response_mode: str = "student", preferred_engine: Optional[str] = None
     ) -> dict:
@@ -211,21 +529,12 @@ class PipelineOrchestrator:
             # Instant Short-Circuit Routing for Non-Scientific queries:
             if classification.intent in ["GREETING", "APP_CAPABILITIES", "CATALOG_INQUIRY", "OUT_OF_SCOPE", "AMBIGUOUS"]:
                 logger.info(f"      {PREP_TAG} Fast Path Triggered for Intent='{classification.intent}'. Returning direct response without RAG.")
-                
+
                 if classification.intent == "CATALOG_INQUIRY":
                     from services.ai_rag_engine.app.pipeline.preprocessing.catalog_manager import catalog_manager
                     direct_msg = await catalog_manager.answer_inquiry(query=query, chat_history=chat_history)
                 else:
-                    direct_msg = classification.direct_response
-                    if not direct_msg:
-                        if classification.intent == "GREETING":
-                            direct_msg = "أهلاً بك وسهلاً في منصة زاد للعلوم الشرعية. كيف يمكنني مساعدتك في مسائلك وبحوثك العلمية اليوم؟"
-                        elif classification.intent == "APP_CAPABILITIES":
-                            direct_msg = "أنا 'زاد'، مساعد ذكي متخصص في العلوم الشرعية الإسلامية، أعتمد على أمهات كتب التراث المعتمدة في الفقه، والعقيدة، والتفسير، والحديث، والسيرة، وتاريخ المسلمين وعلوم العربية، وأوثق إجاباتي من مصادرها الأصلية."
-                        elif classification.intent == "OUT_OF_SCOPE":
-                            direct_msg = "أعتذر منك، أنا مساعد متخصص حصراً في العلوم الشرعية والتراث الإسلامي، ولا أستطيع الإجابة عن الموضوعات العامة أو التقنية والدنيوية الخارجة عن هذا التخصص."
-                        else:  # AMBIGUOUS
-                            direct_msg = "سؤالك غير واضح أو تنقصه بعض التفاصيل. أرجو منك توضيح مسألتك أو ذكر مزيد من التفاصيل لأتمكن من إفادتك بدقة."
+                    direct_msg = self._build_direct_intent_message(classification)
 
                 if session_id:
                     await memory_service.add_interaction(session_id, query, direct_msg)
@@ -248,166 +557,30 @@ class PipelineOrchestrator:
 
             logger.info("-" * 70)
 
-            # Check if explicit filters (book/author/madhhab) were detected by LLM 1 (ZadIntentClassifier)
-            has_explicit_filters = getattr(classification, "has_filters", False)
-
-            if not has_explicit_filters:
-                # Fast Path: No book/author filters requested. Bypass LLM 2 to save ~3.5s and LLM tokens!
-                logger.info(f"{ORCH_TAG} [STEP 2] FAST PATH ⚡: No explicit filters requested (has_filters=False).")
-                rewritten_sq = classification.search_query if classification.search_query else query
-                logger.info(f"      {PREP_TAG} Classical Search Query: '{rewritten_sq}'")
-                logger.info(f"      {PREP_TAG} Bypassed LLM 2 preprocessing (~3.5s saved).")
-                search_queries = [rewritten_sq]
-                multi_filters = [{}]
-                global_madhhab = getattr(classification, "raw_madhhab_mention", None)
-                logger.info("-" * 70)
-            else:
-                # Step 2: Query Preprocessing (Extraction & Canonical Filtering via Gemini)
-                logger.info(f"{ORCH_TAG} [STEP 2] QUERY REWRITING & METADATA EXTRACTION (Gemini)")
-                prep_start_time = time.time()
-                logger.info(f"      {PREP_TAG} Explicit filters detected. Analyzing user query with Catalog Schema: '{query}'")
-                
-                preprocessing_result = await self.preprocessor.process_query(
-                    user_input=query, chat_history=chat_history, domain=domain
-                )
-
-                prep_time = time.time() - prep_start_time
-                logger.info(f"      {PREP_TAG} Total distinct questions detected: {preprocessing_result.total_questions}")
-                for i, q in enumerate(preprocessing_result.questions, 1):
-                    logger.info(f"      {PREP_TAG} Q{i} -> '{q.search_query}'")
-                    logger.info(f"      {PREP_TAG}      -> Safe: {q.is_safe} | Ambiguous: {q.is_ambiguous}")
-                    
-                logger.info(f"      {TIMER_TAG} Query Classification Phase took {prep_time:.2f}s")
-                logger.info("-" * 70)
-
-                # Step 3: Guardrails
-                logger.info(f"{ORCH_TAG} [STEP 3] GUARDRAILS & ROUTING")
-                unsafe_questions = [q for q in preprocessing_result.questions if not q.is_safe]
-                if unsafe_questions:
-                    logger.warning(f"      [Guardrail] Rejected query: flagged as unsafe or out-of-domain.")
-                    
-                    # Fetch dynamic rejection message, fallback to default if missing
-                    dynamic_rejection = getattr(unsafe_questions[0], 'rejection_message', None)
-                    
-                    apology_msg = dynamic_rejection or (
-                        "أعتذر، أنا زاد، مساعد متخصص في العلوم الشرعية والعلوم المرتبطة بها، ولذلك لا أستطيع الإجابة عن الأسئلة الخارجة عن نطاق تخصصي.\n\n"
-                        "يمكنني مساعدتك في المجالات التالية:\n\n"
-                        "• الفقه\n"
-                        "• العقيدة\n"
-                        "• السيرة النبوية\n"
-                        "• الحديث وعلومه\n"
-                        "• التفسير\n"
-                        "• علوم القرآن\n"
-                        "• علوم اللغة العربية\n"
-                        "• التاريخ الإسلامي\n\n"
-                        "إذا كان لديك سؤال في أحد هذه المجالات، فسأسعى إلى تقديم إجابة دقيقة مستنداً إلي أمهات الكتب."
-                    )
-                    
-                    if session_id:
-                        await memory_service.add_interaction(session_id, query, apology_msg)
-                    
-                    return {"answer": apology_msg, "citations": {}, "domain": domain, "response_mode": response_mode}
-
-                ambiguous_questions = [q for q in preprocessing_result.questions if q.is_ambiguous]
-                if ambiguous_questions:
-                    logger.warning(f"      [Guardrail] Rejected query: flagged as ambiguous.")
-                    clarification_msg = ambiguous_questions[0].clarification_message or "عذراً، سؤالك غير واضح. هل يمكنك تحديد ما تقصده بدقة؟"
-                    
-                    if session_id:
-                        await memory_service.add_interaction(session_id, query, clarification_msg)
-                    
-                    return {"answer": clarification_msg, "citations": {}, "domain": domain, "response_mode": response_mode}
-                
-                logger.info(f"      [Guardrail] Passed. Query is safe and clear.")
-                logger.info("-" * 70)
-
-                # Step 4: Dynamic Filtering
-                logger.info(f"{ORCH_TAG} [STEP 4] DYNAMIC SEARCH FILTERING")
-                
-                search_queries = []
-                multi_filters = []
-                global_madhhab = None
-                
-                for q in preprocessing_result.questions:
-                    sq = q.search_query if q.search_query else query
-                    search_queries.append(sq)
-                    
-                    q_filters = {}
-                    if q.metadata:
-                        if q.metadata.madhhab and not global_madhhab:
-                            global_madhhab = q.metadata.madhhab
-                        if q.metadata.author:
-                            q_filters["metadata.author"] = q.metadata.author
-                        if q.metadata.source_book:
-                            q_filters["metadata.book_title"] = q.metadata.source_book
-                    multi_filters.append(q_filters)
-
-                if not search_queries:
-                    search_queries = [query]
-                    multi_filters = [{}]
-
-                logger.info(f"      {RET_TAG} Applying distinct filters per query:")
-                for idx, mf in enumerate(multi_filters):
-                    if mf:
-                        logger.info(f"      {RET_TAG}      -> Q{idx+1} Filters: {mf}")
-                    else:
-                        logger.info(f"      {RET_TAG}      -> Q{idx+1} Filters: None (Broad Search)")
-
-                logger.info("-" * 70)
+            early_resp, search_queries, multi_filters, global_madhhab = await self._build_search_plan(
+                query=query,
+                domain=domain,
+                chat_history=chat_history,
+                classification=classification,
+                session_id=session_id,
+                response_mode=response_mode,
+            )
+            if early_resp is not None:
+                return early_resp
 
             # Step 5: Retrieval (Dynamic routing based on runtime engine mode)
-            active_mode = (preferred_engine or engine_manager.get_mode()).lower().strip()
-            engine_used = active_mode
             retrieval_start_time = time.time()
-
-            if active_mode == "turath":
-                logger.info(f"{ORCH_TAG} [STEP 5] ⚡ TURATH STATELESS RETRIEVAL (0% Mongo)")
-                parents = await self._retrieve_via_turath(
-                    queries=search_queries, domain=domain, madhhab=global_madhhab, multi_filters=multi_filters
-                )
-                engine_used = "turath"
-            elif active_mode == "mongo":
-                logger.info(f"{ORCH_TAG} [STEP 5] 🍃 MONGO HYBRID RETRIEVAL")
-                parents = await self.retrieval_service.retrieve_multi(
-                    queries=search_queries, 
-                    domain=domain, 
-                    madhhab=global_madhhab,
-                    custom_filters=None,
-                    multi_filters=multi_filters
-                )
-                engine_used = "mongo"
-            else:  # "auto" -> Turath primary, Mongo automatic fallback
-                logger.info(f"{ORCH_TAG} [STEP 5] 🛡️ AUTO-ROUTER RETRIEVAL (Primary: Turath, Fallback: Mongo)")
-                try:
-                    parents = await self._retrieve_via_turath(
-                        queries=search_queries, domain=domain, madhhab=global_madhhab, multi_filters=multi_filters
-                    )
-                    if not parents:
-                        logger.warning(f"{ORCH_TAG} [Auto-Router] Turath returned 0 results. Triggering automatic Fallback to Mongo!")
-                        parents = await self.retrieval_service.retrieve_multi(
-                            queries=search_queries, 
-                            domain=domain, 
-                            madhhab=global_madhhab,
-                            custom_filters=None,
-                            multi_filters=multi_filters
-                        )
-                        engine_used = "mongo (fallback)"
-                    else:
-                        engine_used = "turath"
-                except Exception as err:
-                    logger.warning(f"{ORCH_TAG} [Auto-Router] Turath error ({err}). Triggering automatic Fallback to Mongo!")
-                    parents = await self.retrieval_service.retrieve_multi(
-                        queries=search_queries, 
-                        domain=domain, 
-                        madhhab=global_madhhab,
-                        custom_filters=None,
-                        multi_filters=multi_filters
-                    )
-                    engine_used = "mongo (fallback)"
+            parents, engine_used = await self._run_retrieval_by_mode(
+                search_queries=search_queries,
+                domain=domain,
+                global_madhhab=global_madhhab,
+                multi_filters=multi_filters,
+                preferred_engine=preferred_engine,
+            )
 
             logger.info(f"      {TIMER_TAG} Total Retrieval Pipeline took {time.time() - retrieval_start_time:.2f}s")
             logger.info(f"      {RET_TAG} Found {len(parents) if parents else 0} parent context chunks.")
-            
+
             if parents:
                 logger.info(f"      {RET_TAG} Extracted Sources:")
                 for i, p in enumerate(parents, 1):
@@ -415,36 +588,24 @@ class PipelineOrchestrator:
                     hierarchy = meta.get("hierarchy", "N/A")
                     book_title = meta.get("book_title", "N/A")
                     author = meta.get("author", "N/A")
-                    
-                    if isinstance(hierarchy, list):
-                        hierarchy_str = " > ".join([str(h) for h in hierarchy])
-                    else:
-                        hierarchy_str = str(hierarchy)
+                    hierarchy_str = " > ".join([str(h) for h in hierarchy]) if isinstance(hierarchy, list) else str(hierarchy)
                     if len(hierarchy_str) > 60:
                         hierarchy_str = hierarchy_str[:57] + "..."
-                        
                     logger.info(f"      {RET_TAG}      {i}. {book_title} ({author}) | {hierarchy_str}")
 
             if not parents:
-                logger.warning(
-                    f"      [Retrieval] No related texts found for query in domain='{domain}'."
-                )
+                logger.warning(f"      [Retrieval] No related texts found for query in domain='{domain}'.")
                 apology_msg = "عذراً، لم أتمكن من العثور على معلومات دقيقة في المصادر والكتب المعتمدة لدي للإجابة على هذا السؤال."
-                
                 if session_id:
                     await memory_service.add_interaction(session_id, query, apology_msg)
-                
                 return {"answer": apology_msg, "citations": {}, "domain": domain, "response_mode": response_mode, "context": []}
 
             logger.info("-" * 70)
-            
+
             # Step 6: Generation
             logger.info(f"{ORCH_TAG} [STEP 6] RESPONSE GENERATION")
             gen_start_time = time.time()
-            
-            # Join the rewritten, explicit search queries to send to the Generation LLM
             explicit_queries_for_llm = "\n".join([f"- {q}" for q in search_queries])
-            
             combined_query = (
                 f"سؤال المستخدم الأصلي:\n{query}\n\n"
                 f"محاور البحث التي تم استخراجها:\n{explicit_queries_for_llm}"
@@ -455,35 +616,17 @@ class PipelineOrchestrator:
             )
             logger.info(f"      {TIMER_TAG} Generation Phase took {time.time() - gen_start_time:.2f}s")
 
-            # Step 5: Save Interaction to Memory
             if session_id:
-                answer_text = response_data.get("answer", "")
-                await memory_service.add_interaction(session_id, query, answer_text)
+                await memory_service.add_interaction(session_id, query, response_data.get("answer", ""))
 
             logger.info("-" * 70)
             end_time = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             logger.info(f"{ORCH_TAG} [TOTAL TIME] Pipeline completed successfully in {time.time() - global_start_time:.2f}s at [{end_time}]")
             logger.info("=" * 70 + "\n")
-            
+
             if isinstance(response_data, dict):
                 response_data["engine_used"] = engine_used
-                # Expose all context chunks that fed into the model
-                response_data["context"] = [
-                    {
-                        "parent_id": getattr(p, "parent_id", ""),
-                        "book_title": (getattr(p, "metadata", None) or {}).get("book_title", "غير محدد"),
-                        "author": (getattr(p, "metadata", None) or {}).get("author", "غير محدد"),
-                        "chapter_title": (getattr(p, "metadata", None) or {}).get("chapter_title", ""),
-                        "hierarchy": (getattr(p, "metadata", None) or {}).get("hierarchy", []),
-                        "start_page": (getattr(p, "metadata", None) or {}).get("start_page", 1),
-                        "end_page": (getattr(p, "metadata", None) or {}).get("end_page", 1),
-                        "source_url": (getattr(p, "metadata", None) or {}).get("source_url", ""),
-                        "score": round(float(getattr(p, "best_child_score", 0.0)), 4),
-                        "engine": (getattr(p, "metadata", None) or {}).get("engine", engine_used),
-                        "content": getattr(p, "content", "")
-                    }
-                    for p in (parents or [])
-                ]
+                response_data["context"] = self._build_context_items(parents, engine_used)
             return response_data
 
         except UserApiKeyError:

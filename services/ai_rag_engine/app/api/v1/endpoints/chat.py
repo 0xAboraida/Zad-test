@@ -16,6 +16,7 @@ Why this file?
     the core AI logic.
 """
 
+import json
 import logging
 import asyncio
 import re
@@ -492,6 +493,63 @@ async def chat_endpoint(
         raise HTTPException(status_code=500, detail="Internal Server Error")
     finally:
         reset_user_gemini_keys(key_token)
+
+
+@router.post(
+    "/ask-stream",
+    summary="Stream RAG pipeline stages and answer tokens via SSE",
+)
+async def chat_stream_endpoint(
+    request: ChatRequest,
+    x_gemini_api_keys: Optional[str] = Header(default=None, alias="X-Gemini-Api-Keys"),
+):
+    domain_str = DOMAIN_MAPPING.get(request.domain)
+    if not domain_str:
+        logger.warning(f"Invalid domain ID received: {request.domain}")
+        raise HTTPException(status_code=400, detail="Invalid domain ID")
+
+    async def event_generator():
+        key_token = None
+        try:
+            key_token = _bind_request_gemini_keys(x_gemini_api_keys, request.user_api_keys)
+            async for event in orchestrator.generate_chat_stream(
+                query=request.query,
+                domain=domain_str,
+                session_id=request.session_id,
+                response_mode=request.response_mode or "student",
+                preferred_engine=request.preferred_engine,
+            ):
+                yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
+        except UserApiKeyError as uke:
+            logger.warning(
+                f"[ChatStreamEndpoint] BYOK Gemini error (HTTP {uke.status_code}): {uke.message}"
+            )
+            payload = {
+                "event": "error",
+                "status_code": uke.status_code,
+                "message": uke.message,
+            }
+            yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+        except Exception as e:
+            logger.error(f"Error in chat stream endpoint: {redact_api_keys(e)}", exc_info=True)
+            payload = {
+                "event": "error",
+                "status_code": 500,
+                "message": "Internal Server Error",
+            }
+            yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+        finally:
+            reset_user_gemini_keys(key_token)
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 @router.post("/transcribe", summary="Transcribe audio to text using Groq Whisper API")
