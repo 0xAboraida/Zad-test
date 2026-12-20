@@ -160,9 +160,10 @@ class CatalogManager:
         # ── 1. Primary: Gemini Multi-Key Rotation ────────────────────────────
         from services.ai_rag_engine.app.config.key_manager import (
             UserApiKeyError,
-            call_with_aq_vertex_fallback,
+            call_gemini_with_fallbacks,
             classify_user_key_exception,
             gemini_key_manager,
+            get_gemini_extra_kwargs,
             invoke_sync_with_timeout,
             is_model_not_found_error,
             is_transient_gemini_error,
@@ -179,21 +180,17 @@ class CatalogManager:
         if not valid_keys and all_keys:
             valid_keys = all_keys
 
-        base_extra_kwargs = {}
-        if "lite" not in settings.LLM_MODEL_NAME.lower():
-            base_extra_kwargs["thinking_budget"] = 0
-
         last_gemini_exc: Optional[Exception] = None
         transient_failures = 0
         for attempt, key in enumerate(valid_keys):
             try:
                 logger.info(f"[CatalogManager] Answering via Gemini (Attempt {attempt+1}/{len(valid_keys)})...")
-                response = await call_with_aq_vertex_fallback(
-                    lambda bk, k=key: ChatGoogleGenerativeAI(
-                        model=settings.LLM_MODEL_NAME,
+                response = await call_gemini_with_fallbacks(
+                    lambda bk, model_name, k=key: ChatGoogleGenerativeAI(
+                        model=model_name,
                         google_api_key=k,
                         max_retries=0,
-                        request_timeout=15,
+                        request_timeout=20,
                         safety_settings={
                             HarmCategory.HARM_CATEGORY_HARASSMENT: HarmBlockThreshold.BLOCK_NONE,
                             HarmCategory.HARM_CATEGORY_HATE_SPEECH: HarmBlockThreshold.BLOCK_NONE,
@@ -201,10 +198,13 @@ class CatalogManager:
                             HarmCategory.HARM_CATEGORY_DANGEROUS_CONTENT: HarmBlockThreshold.BLOCK_NONE,
                         },
                         temperature=0.1,
-                        **base_extra_kwargs,
-                        **bk,
+                        **get_gemini_extra_kwargs(
+                            k,
+                            model_name,
+                            force_vertex=bool(bk["vertexai"]) if "vertexai" in bk else None,
+                        ),
                     ),
-                    lambda client: invoke_sync_with_timeout(client.invoke, messages, timeout=18.0),
+                    lambda client: invoke_sync_with_timeout(client.invoke, messages, timeout=22.0),
                     key,
                 )
                 logger.info("[CatalogManager] Answer successfully generated via Gemini.")

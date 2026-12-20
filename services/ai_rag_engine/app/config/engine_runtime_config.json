@@ -1,4 +1,5 @@
 {
-  "engine_mode": "mongo",
-  "use_reranker": false
+  "engine_mode": "auto",
+  "use_reranker": false,
+  "retrieval_mode": "child_windows"
 }

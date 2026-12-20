@@ -13,7 +13,10 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from typing import List, Dict, Any, Optional
 from pathlib import Path
+import asyncio
 import json
+import os
+import logging
 
 from ..storage.qdrant_client_manager import TurathQdrantManager
 from ..storage.collection_registry import TurathCollectionRegistry
@@ -26,6 +29,7 @@ from ..retrieval.stateless_parent_fetcher import TurathStatelessParentFetcher
 from ..config import turath_config
 
 router = APIRouter(prefix="/api/v1/turath-rag", tags=["Turath Stateless RAG"])
+logger = logging.getLogger(__name__)
 
 # Singletons
 cluster_reg = TurathClusterRegistry()
@@ -80,7 +84,27 @@ class QueryRequest(BaseModel):
     target_collection: Optional[str] = None
     book_id: Optional[int] = None
     author: Optional[str] = None
+    source_scope: Optional[str] = None
     top_k: int = 5
+
+
+class IngestArticleItem(BaseModel):
+    url: Optional[str] = None
+    title: Optional[str] = None
+    html: Optional[str] = None
+    content: Optional[str] = None
+    author: Optional[str] = None
+    date: Optional[str] = None
+    tags: List[str] = Field(default_factory=list)
+    source: Optional[str] = None
+    source_type: Optional[str] = None
+    article_id: Optional[str] = None
+
+
+class IngestArticlesRequest(BaseModel):
+    articles: List[IngestArticleItem]
+    target_collection: Optional[str] = None
+    cluster_id: str = "cluster_1"
 
 
 class PreviewChunksRequest(BaseModel):
@@ -129,6 +153,13 @@ async def add_cluster(req: AddClusterRequest):
         fanout_retriever.cluster_managers = cluster_reg.get_all_managers()
         return {"status": "success", "cluster": new_c}
     except Exception as e:
+        # Never log the request body or API key. Qdrant's response/status and
+        # traceback are useful to distinguish auth failures from transport errors.
+        logger.exception(
+            "Failed to add Qdrant cluster name=%r url=%r",
+            req.name,
+            req.url.split("@")[-1].split("?")[0],
+        )
         raise HTTPException(status_code=400, detail=str(e))
 
 
@@ -152,9 +183,13 @@ async def create_collection(cluster_id: str, req: CreateCollectionRequest):
     """
     try:
         coll_name = req.collection_name.strip()
-        cluster_reg.create_collection(cluster_id, coll_name)
+        created = cluster_reg.create_collection(cluster_id, coll_name)
+        if not created:
+            raise RuntimeError(
+                f"فشل إنشاء المجموعة '{coll_name}' على Qdrant. راجع سجل خدمة RAG لمعرفة سبب الرفض."
+            )
         TurathCollectionRegistry.save_collection_meta(
-            coll_id=coll_name,
+            name=coll_name,
             arabic_name=req.arabic_name or coll_name,
             icon=req.icon or "📚",
             description=req.description or "",
@@ -317,7 +352,18 @@ async def _run_ingest_background(book_id: int, target_collection: Optional[str],
         }
         return
 
-    batcher = TurathChunkBatcher(qdrant_manager=selected_qdrant)
+    try:
+        from ...models.embedding_models.factory import get_embedding_model
+        embedder = get_embedding_model()
+    except Exception as e:
+        _ingest_progress[book_id] = {
+            "stage": "failed",
+            "percentage": 0,
+            "message": f"تعذر تحميل نموذج التضمين: {str(e)}"
+        }
+        return
+
+    batcher = TurathChunkBatcher(qdrant_manager=selected_qdrant, embedding_model=embedder)
 
     def on_progress(stage: str, current: int, total: int, message: str):
         pct = int((current / max(total, 1)) * 100) if total > 0 else current
@@ -338,7 +384,7 @@ async def _run_ingest_background(book_id: int, target_collection: Optional[str],
 
         cluster_reg.record_ingested_book(
             cluster_id=cluster_id,
-            collection_name=res.get("collection_name", target_collection or "general"),
+            collection_name=res.get("collection") or target_collection or "general",
             book_id=book_id,
             title=res.get("book_title", f"Book {book_id}"),
             author=res.get("author", ""),
@@ -374,6 +420,7 @@ async def trigger_ingestion(req: IngestRequest, bg_tasks: BackgroundTasks):
 @router.post("/query")
 async def test_turath_query(req: QueryRequest):
     dense_vec = [0.0] * turath_config.dense_vector_size
+    sparse_vec = None
 
     try:
         from ...models.embedding_models.factory import get_embedding_model
@@ -383,15 +430,25 @@ async def test_turath_query(req: QueryRequest):
         else:
             emb_res = await asyncio.to_thread(embedder.embed_query, req.query)
         dense_vec = emb_res.dense
+        sparse_vec = getattr(emb_res, "sparse", None)
     except Exception:
         pass
+
+    target_collection = req.target_collection
+    if not target_collection and req.source_scope:
+        scoped = TurathCollectionRegistry.get_collections_for_query(
+            req.domain, req.madhhab, source_scope=req.source_scope
+        )
+        if scoped:
+            target_collection = scoped[0]
 
     fanout_retriever.cluster_managers = cluster_reg.get_all_managers()
     results, children, logs = await fanout_retriever.retrieve(
         query=req.query,
         dense_query=dense_vec,
+        sparse_query=sparse_vec,
         target_cluster=req.target_cluster,
-        target_collection=req.target_collection,
+        target_collection=target_collection,
         book_id=req.book_id,
         author=req.author,
         domain=req.domain,
@@ -401,7 +458,7 @@ async def test_turath_query(req: QueryRequest):
 
     return {
         "query": req.query,
-        "target_collections": [req.target_collection] if req.target_collection else TurathCollectionRegistry.get_collections_for_query(req.domain, req.madhhab),
+        "target_collections": [target_collection] if target_collection else TurathCollectionRegistry.get_collections_for_query(req.domain, req.madhhab),
         "results_count": len(results),
         "children_count": len(children),
         "logs": logs,
@@ -416,6 +473,7 @@ async def test_turath_query(req: QueryRequest):
                 "hierarchy": p.hierarchy,
                 "start_page": p.start_page,
                 "end_page": p.end_page,
+                "matched_page": p.matched_page,
                 "content_preview": p.content[:400] + ("..." if len(p.content) > 400 else ""),
                 "full_content": p.content,
                 "score": round(p.best_child_score, 4),
@@ -434,6 +492,7 @@ async def test_turath_query_stream(req: QueryRequest):
     Emits execution logs, child chunks, candidate parents, and enriched parents progressively.
     """
     dense_vec = [0.0] * turath_config.dense_vector_size
+    sparse_vec = None
 
     try:
         from ...models.embedding_models.factory import get_embedding_model
@@ -443,18 +502,28 @@ async def test_turath_query_stream(req: QueryRequest):
         else:
             emb_res = await asyncio.to_thread(embedder.embed_query, req.query)
         dense_vec = emb_res.dense
+        sparse_vec = getattr(emb_res, "sparse", None)
     except Exception:
         pass
 
     fanout_retriever.cluster_managers = cluster_reg.get_all_managers()
+
+    target_collection = req.target_collection
+    if not target_collection and req.source_scope:
+        scoped = TurathCollectionRegistry.get_collections_for_query(
+            req.domain, req.madhhab, source_scope=req.source_scope
+        )
+        if scoped:
+            target_collection = scoped[0]
 
     async def event_generator():
         try:
             async for ev in fanout_retriever.retrieve_stream(
                 query=req.query,
                 dense_query=dense_vec,
+                sparse_query=sparse_vec,
                 target_cluster=req.target_cluster,
-                target_collection=req.target_collection,
+                target_collection=target_collection,
                 book_id=req.book_id,
                 author=req.author,
                 domain=req.domain,
@@ -485,7 +554,7 @@ async def inspect_book_structure(book_id: int):
 @router.post("/preview-chunks")
 async def preview_chunks_with_originals(req: PreviewChunksRequest):
     """
-    Step 2: Previews 400-word chunks sliced with TurathHeadingAnchorSlicer,
+    Step 2: Previews 300-word chunks sliced with TurathHeadingAnchorSlicer,
     providing side-by-side comparison with the full original chapter and app.turath.io links.
     """
     try:
@@ -544,7 +613,10 @@ def update_kaggle_credentials(req: UpdateKaggleCredentialsRequest):
     os.environ["KAGGLE_USERNAME"] = req.username.strip()
     os.environ["KAGGLE_KEY"] = req.key.strip()
     os.environ["KAGGLE_API_TOKEN"] = req.key.strip()
-    return kaggle_runner.verify_credentials()
+    result = kaggle_runner.verify_credentials()
+    if result.get("valid"):
+        kaggle_runner.persist_credentials(kaggle_runner.username, kaggle_runner.token)
+    return result
 
 
 @router.get("/kaggle/status/{kernel_slug:path}")
@@ -578,5 +650,112 @@ def cancel_active_ingestion_job(book_id: int):
     Cancels/resets an active job for a specific book.
     """
     return kaggle_runner.cancel_active_job(book_id=book_id)
+
+
+# ---------------------------------------------------------------------------
+# Phase 7: Salafi Da'wah articles (flag-gated via ENABLE_SALAFI_DAWAH)
+# ---------------------------------------------------------------------------
+
+@router.get("/salafi-dawah/status")
+async def salafi_dawah_status():
+    """Returns the Salafi Da'wah collection configuration and flag state."""
+    from ...config.settings import settings
+
+    return {
+        "enabled": TurathCollectionRegistry.is_salafi_dawah_enabled(),
+        "collection": TurathCollectionRegistry.get_salafi_dawah_collection(),
+        "chunk_words": int(getattr(settings, "SALAFI_DAWAH_CHUNK_WORDS", 300)),
+        "overlap_words": int(getattr(settings, "SALAFI_DAWAH_OVERLAP_WORDS", 50)),
+    }
+
+
+async def _hydrate_article_payloads(req: IngestArticlesRequest):
+    """Fills missing HTML from article URLs; returns (payloads, errors)."""
+    payloads: List[Dict[str, Any]] = []
+    errors: List[Dict[str, Any]] = []
+
+    async def prepare_one(item: IngestArticleItem):
+        data = item.model_dump()
+        if not (data.get("html") or data.get("content")):
+            url = (data.get("url") or "").strip()
+            if not url:
+                return None, {"error": "Article requires html/content or url."}
+            if not url.lower().startswith(("http://", "https://")):
+                return None, {"url": url, "error": "Only http/https article URLs are allowed."}
+            try:
+                import httpx
+
+                async with httpx.AsyncClient(
+                    timeout=15.0,
+                    follow_redirects=True,
+                    headers={"User-Agent": "ZadRAG-SalafiDawah/1.0", "Accept-Language": "ar,en;q=0.5"},
+                ) as client:
+                    resp = await client.get(url)
+                    resp.raise_for_status()
+                    data["html"] = resp.text
+            except Exception as exc:  # noqa: BLE001 - report per-article error
+                return None, {"url": url, "error": str(exc)}
+        return data, None
+
+    results = await asyncio.gather(*(prepare_one(item) for item in req.articles))
+    for data, err in results:
+        if err:
+            errors.append(err)
+        elif data:
+            payloads.append(data)
+    return payloads, errors
+
+
+@router.post("/salafi-dawah/ingest-articles")
+async def ingest_salafi_dawah_articles(req: IngestArticlesRequest):
+    """Ingests Salafi Da'wah articles (HTML → clean text → 300/50 chunks).
+
+    Disabled unless ``ENABLE_SALAFI_DAWAH=true``; articles are stored in the
+    dedicated collection and only retrieved when ``source_scope='salafi_dawah'``.
+    """
+    if not TurathCollectionRegistry.is_salafi_dawah_enabled():
+        raise HTTPException(
+            status_code=403,
+            detail="Salafi Da'wah ingestion is disabled (set ENABLE_SALAFI_DAWAH=true).",
+        )
+    if not req.articles:
+        raise HTTPException(status_code=400, detail="No articles provided.")
+
+    cluster_id = (req.cluster_id or "cluster_1").strip() or "cluster_1"
+    selected_qdrant = cluster_reg.get_manager(cluster_id) or cluster_reg.get_manager("cluster_1")
+    if not selected_qdrant:
+        raise HTTPException(status_code=503, detail=f"Qdrant cluster '{cluster_id}' is not connected.")
+
+    try:
+        from ...models.embedding_models.factory import get_embedding_model
+        from ..ingestion.article_batcher import SalafiDawahArticleBatcher
+
+        embedder = get_embedding_model()
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=503, detail=f"Could not load embedding model: {exc}")
+
+    payloads, errors = await _hydrate_article_payloads(req)
+    if not payloads:
+        return {
+            "success": False,
+            "collection": TurathCollectionRegistry.get_salafi_dawah_collection(),
+            "articles_count": 0,
+            "chunks_count": 0,
+            "errors": errors,
+        }
+
+    batcher = SalafiDawahArticleBatcher(qdrant_manager=selected_qdrant, embedding_model=embedder)
+    try:
+        result = await batcher.ingest_articles(
+            articles=payloads,
+            target_collection=req.target_collection,
+            cluster_id=cluster_id,
+        )
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=500, detail=str(exc))
+
+    if errors:
+        result["errors"] = errors
+    return result
 
 

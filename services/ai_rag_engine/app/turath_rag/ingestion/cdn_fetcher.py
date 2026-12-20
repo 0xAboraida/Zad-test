@@ -17,6 +17,12 @@ from ..models import TurathBookMeta
 
 logger = logging.getLogger(__name__)
 
+_TURATH_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36",
+    "Accept": "*/*",
+    "Referer": "https://app.turath.io/",
+}
+
 
 class TurathCDNFetcher:
     """
@@ -43,7 +49,7 @@ class TurathCDNFetcher:
         for attempt in range(1, 4):
             try:
                 async with httpx.AsyncClient(timeout=self.timeout, limits=limits) as client:
-                    resp = await client.get(meta_url)
+                    resp = await client.get(meta_url, headers=_TURATH_HEADERS)
                     if resp.status_code != 200:
                         raise RuntimeError(f"Failed to fetch metadata for book {book_id} (Status {resp.status_code})")
 
@@ -55,16 +61,40 @@ class TurathCDNFetcher:
 
                     # Extract author
                     author = "غير معروف"
-                    m_author = re.search(r"المؤلف:\s*(.*?)(?:\n|\(ت|$)", info_text)
+                    m_author = re.search(r"(?m)^\s*المؤلف:\s*(.+?)\s*$", info_text)
                     if m_author:
                         author = m_author.group(1).strip()
 
                     # Extract death year
                     death = None
-                    m_death = re.search(r"\(ت\s*([\d٠-٩]+)[^\)]*\)", info_text)
+                    m_death = re.search(
+                        r"\(\s*[0-9٠-٩۰-۹]{2,4}\s*[-–—]\s*([0-9٠-٩۰-۹]{2,4})\s*هـ",
+                        info_text,
+                    )
+                    if not m_death:
+                        m_death = re.search(
+                            r"\(\s*[0-9٠-٩۰-۹]{2,4}\s*[-–—]\s*[0-9٠-٩۰-۹]{2,4}\s*م\s*=\s*([0-9٠-٩۰-۹]{2,4})\s*هـ",
+                            info_text,
+                        )
+                    if not m_death:
+                        m_death = re.search(r"\(\s*ت\s*([0-9٠-٩۰-۹]+)[^\)]*\)", info_text)
+                    if not m_death and meta_obj.get("author_id"):
+                        try:
+                            author_resp = await client.get(
+                                f"{self.api_url}/author?id={meta_obj['author_id']}&{self.ver}",
+                                headers=_TURATH_HEADERS,
+                            )
+                            if author_resp.status_code == 200:
+                                biography = str(author_resp.json().get("biography") or "")
+                                m_death = re.search(
+                                    r"\(\s*[0-9٠-٩۰-۹]{2,4}\s*[-–—]\s*([0-9٠-٩۰-۹]{2,4})\s*هـ",
+                                    biography,
+                                )
+                        except Exception as exc:
+                            logger.debug("Could not fetch author biography for book %s: %s", book_id, exc)
                     if m_death:
                         d_str = m_death.group(1).strip()
-                        t_map = str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789")
+                        t_map = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
                         death = d_str.translate(t_map) + "هـ"
 
                     book_meta = TurathBookMeta(
@@ -73,6 +103,8 @@ class TurathCDNFetcher:
                         author=author,
                         author_death=death,
                         category=meta_obj.get("cat_name", ""),
+                        sub_category=meta_obj.get("cat_name", ""),
+                        madhhab="الفقه الحنبلي" if "حنب" in meta_obj.get("cat_name", "") else None,
                         total_pages=meta_obj.get("pages_count", 0)
                     )
                     return book_meta, titletree
@@ -103,7 +135,7 @@ class TurathCDNFetcher:
 
         try:
             async with httpx.AsyncClient(timeout=self.timeout, limits=limits) as client:
-                cdn_resp = await client.get(cdn_url)
+                cdn_resp = await client.get(cdn_url, headers=_TURATH_HEADERS)
                 if cdn_resp.status_code == 200:
                     cdn_json = cdn_resp.json()
                     pages_list = cdn_json.get("pages", [])

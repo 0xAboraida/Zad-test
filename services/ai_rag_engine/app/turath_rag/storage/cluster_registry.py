@@ -54,13 +54,18 @@ class TurathClusterRegistry:
 
     def _load_config(self) -> None:
         """Loads cluster accounts from persistent JSON file or seeds from .env."""
+        config_readable = True
         if CONFIG_PATH.exists():
             try:
-                with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+                # utf-8-sig tolerates a BOM written by some editors/tools.
+                with open(CONFIG_PATH, "r", encoding="utf-8-sig") as f:
                     self._clusters_data = json.load(f)
             except Exception as e:
+                # Never overwrite an unreadable config: it may still hold valid
+                # credentials. Keep it on disk and fall back to .env for this run.
                 logger.error(f"[TurathClusterRegistry] Error loading {CONFIG_PATH}: {e}")
                 self._clusters_data = {}
+                config_readable = False
 
         # Seed defaults from .env if empty
         if not self._clusters_data:
@@ -86,7 +91,8 @@ class TurathClusterRegistry:
                     "created_at": datetime.now().isoformat()
                 }
 
-            self._save_config()
+            if config_readable:
+                self._save_config()
 
         # Initialize managers
         for cid, info in self._clusters_data.items():

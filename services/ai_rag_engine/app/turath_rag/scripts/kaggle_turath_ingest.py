@@ -4,7 +4,7 @@ Kaggle / Colab Automated 1-Click Ingestion Script for Turath Multi-Collection RA
 ================================================================================
 Usage on Kaggle / Colab with GPU (T4):
 1. Paste this script into a new Kaggle Notebook.
-2. Fill your QDRANT_URL and QDRANT_API_KEY below.
+2. Set QDRANT_API_KEY as a Kaggle/Colab secret (do not paste it into this file).
 3. List the Book IDs you selected from your Admin Hub in BOOKS_TO_INGEST.
 4. Run All!
 ================================================================================
@@ -38,7 +38,7 @@ logger.propagate = False
 # 1. CONFIGURATION: Qdrant Cloud Cluster Details & Target Books
 # ==============================================================================
 QDRANT_URL = "https://691340f7-8013-43f3-86ba-f6c0029d2026.us-east-1-1.aws.cloud.qdrant.io:6333"
-QDRANT_API_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJhY2Nlc3MiOiJtIiwic3ViamVjdCI6ImFwaS1rZXk6YTlkNTA4NzAtMTk3NC00MTRjLTk0OTAtNzE4YTg5N2M0ZWM3In0.OLCoaOp1wud38GZGdoNt335a_pmWhMtYtcEMQCTidpI"
+QDRANT_API_KEY = os.getenv("QDRANT_API_KEY", "")
 
 # Target Books: List of Turath Book IDs (as chosen in Admin Dashboard)
 BOOKS_TO_INGEST = [
@@ -46,6 +46,11 @@ BOOKS_TO_INGEST = [
 ]
 TARGET_COLLECTION = None  # None for auto-routing, or explicit collection name
 CUSTOM_BOOK_METADATA = {}  # Injected metadata map: {book_id: {"category": "...", "title": "..."}}
+TURATH_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36",
+    "Accept": "*/*",
+    "Referer": "https://app.turath.io/",
+}
 
 # ==============================================================================
 # 2. AUTO-INSTALL MISSING DEPENDENCIES (Runs automatically in Kaggle/Colab)
@@ -319,11 +324,38 @@ def clean_turath_text(text: str) -> str:
     t = re.sub(r'\n\s*\n+', '\n\n', t)
     return t.strip()
 
-def chunk_preserving_paragraphs(text: str, max_words: int = 400, overlap_words: int = 50, fallback_title: str = "") -> list:
+def extract_page_numbers(text: str) -> list:
+    import re
+    if not text:
+        return []
+    regex = re.compile(r"\[ص:\s*([0-9٠-٩۰-۹]+)\s*\]")
+    tr = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
+    pages = []
+    for raw in regex.findall(text):
+        try:
+            page = int(raw.translate(tr))
+        except Exception:
+            continue
+        if page > 0 and page not in pages:
+            pages.append(page)
+    return pages
+
+
+def resolve_child_page_range(child_text: str, fallback_start: int, fallback_end: int):
+    pages = extract_page_numbers(child_text)
+    if not pages:
+        return int(fallback_start or 1), int(fallback_end or fallback_start or 1)
+    start, end = min(pages), max(pages)
+    if fallback_end:
+        end = min(end, int(fallback_end))
+    return start, max(start, end)
+
+
+def chunk_preserving_paragraphs(text: str, max_words: int = 300, overlap_words: int = 50, fallback_title: str = "") -> list:
     """
     Slices text into Child Chunks following the exact RAG ParentChildChunker methodology:
-    - Target: 400 words per chunk with exactly 50 words sliding overlap.
-    - Margin Exception: If total words <= 400 * 1.2 (480 words), keeps as 1 single chunk without fragmentation.
+    - Target: 300 words per chunk with exactly 50 words sliding overlap.
+    - Margin Exception: If total words <= max_words * 1.2, keeps as one chunk without fragmentation.
     - Paragraph Preservation: Slices character spans directly from the original text,
       preserving all newlines, indents, and paragraph structures.
     """
@@ -335,11 +367,22 @@ def chunk_preserving_paragraphs(text: str, max_words: int = 400, overlap_words: 
     if total_words == 0:
         return []
 
-    margin = int(max_words * 1.2)  # 480 words: generous margin for chapters close to 400 words
+    margin = int(max_words * 1.2)  # Allow a small final chunk tail to be absorbed.
 
-    # If chapter is close to 400 words (up to 480 words), keep as a single chunk
+    # Keep near-target short sections as one chunk (up to 360 words at the 300-word target).
     if total_words <= margin:
         return [text.strip()]
+
+    marker_re = re.compile(r'\[ص:\s*([0-9٠-٩۰-۹]+)\s*\]')
+    markers = list(marker_re.finditer(text))
+
+    def _page_before(pos: int):
+        active = None
+        for marker in markers:
+            if marker.start() >= pos:
+                break
+            active = marker.group(1)
+        return active
 
     chunks = []
     start_w = 0
@@ -357,6 +400,10 @@ def chunk_preserving_paragraphs(text: str, max_words: int = 400, overlap_words: 
         char_end = matches[end_w - 1].end()
         chunk_str = text[char_start:char_end].strip()
         if chunk_str:
+            if not any(marker.start() == char_start for marker in markers):
+                active_page = _page_before(char_start)
+                if active_page:
+                    chunk_str = f"[ص: {active_page}]\n{chunk_str}"
             chunks.append(chunk_str)
 
         if end_w >= total_words:
@@ -398,7 +445,7 @@ class StandaloneQdrantIngestor:
         )
 
         # Indexing for instant filtering
-        for field in ["book_id", "parent_id", "chunk_id", "metadata.category", "metadata.sub_category", "metadata.author", "metadata.book_title", "metadata.domain", "metadata.madhhab"]:
+        for field in ["book_id", "parent_id", "chunk_id", "metadata.category", "metadata.sub_category", "metadata.author", "metadata.book_title", "metadata.domain"]:
             try:
                 self.client.create_payload_index(
                     collection_name=collection_name,
@@ -435,7 +482,7 @@ async def process_book(book_id: int, qdrant: StandaloneQdrantIngestor, model: BG
     async with httpx.AsyncClient(timeout=60.0) as client:
         # 1. Fetch metadata & titletree
         meta_url = f"https://api.turath.io/book?id={book_id}&include=indexes&ver=3"
-        resp = await client.get(meta_url)
+        resp = await client.get(meta_url, headers=TURATH_HEADERS)
         if resp.status_code != 200:
             logger.error(f"Failed to fetch metadata for book {book_id} (Status: {resp.status_code})")
             return
@@ -455,17 +502,47 @@ async def process_book(book_id: int, qdrant: StandaloneQdrantIngestor, model: BG
         info_text = meta.get("info", "")
         author = custom_info.get("author") or "غير معروف"
         if author == "غير معروف":
-            m_author = re.search(r"المؤلف:\s*(.*?)(?:\n|\(ت|$)", info_text)
+            m_author = re.search(r"(?m)^\s*المؤلف:\s*(.+?)\s*$", info_text)
             if m_author:
                 author = m_author.group(1).strip()
 
         death = custom_info.get("author_death")
         if not death:
-            m_death = re.search(r"\(ت\s*([\d٠-٩]+)[^\)]*\)", info_text)
+            m_death = re.search(
+                r"\(\s*[0-9٠-٩۰-۹]{2,4}\s*[-–—]\s*([0-9٠-٩۰-۹]{2,4})\s*هـ",
+                info_text,
+            )
+            if not m_death:
+                m_death = re.search(
+                    r"\(\s*[0-9٠-٩۰-۹]{2,4}\s*[-–—]\s*[0-9٠-٩۰-۹]{2,4}\s*م\s*=\s*([0-9٠-٩۰-۹]{2,4})\s*هـ",
+                    info_text,
+                )
             if m_death:
                 d_str = m_death.group(1).strip()
-                t_map = str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789")
+                t_map = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
                 death = d_str.translate(t_map) + "هـ"
+            if not death:
+                m_death = re.search(r"\(\s*ت\s*([0-9٠-٩۰-۹]+)[^\)]*\)", info_text)
+                if m_death:
+                    t_map = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
+                    death = m_death.group(1).translate(t_map) + "هـ"
+        if not death and meta.get("author_id"):
+            try:
+                author_resp = await client.get(
+                    f"https://api.turath.io/author?id={meta['author_id']}&ver=3",
+                    headers=TURATH_HEADERS,
+                )
+                if author_resp.status_code == 200:
+                    biography = str(author_resp.json().get("biography") or "")
+                    m_death = re.search(
+                        r"\(\s*[0-9٠-٩۰-۹]{2,4}\s*[-–—]\s*([0-9٠-٩۰-۹]{2,4})\s*هـ",
+                        biography,
+                    )
+                    if m_death:
+                        t_map = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
+                        death = m_death.group(1).translate(t_map) + "هـ"
+            except Exception as exc:
+                logger.warning(f"Could not fetch author biography for book {book_id}: {exc}")
 
         headings = meta_json.get("indexes", {}).get("headings", [])
 
@@ -481,7 +558,7 @@ async def process_book(book_id: int, qdrant: StandaloneQdrantIngestor, model: BG
         cdn_url = f"https://files.turath.io/books-v3/{book_id}.json"
         raw_pages = []
         try:
-            cdn_resp = await client.get(cdn_url)
+            cdn_resp = await client.get(cdn_url, headers=TURATH_HEADERS)
             if cdn_resp.status_code == 200:
                 raw_pages = [p.get("text", "") for p in cdn_resp.json().get("pages", [])]
                 logger.info(f"✅ Downloaded {len(raw_pages)} pages from CDN.")
@@ -536,10 +613,10 @@ async def process_book(book_id: int, qdrant: StandaloneQdrantIngestor, model: BG
             trail = " > ".join([x for x in current_hierarchy if x])
             context_prefix = f"الكتاب: {title} | التصنيف: {category} | المسار: {trail} | الصفحات: ص {start_page} إلى ص {end_page}"
 
-            # Child chunking: 400 words per chunk preserving paragraph layout
+            # Child chunking: 300 words per chunk preserving paragraph layout
             child_slices = chunk_preserving_paragraphs(
                 text=clean_node_text,
-                max_words=400,
+                max_words=300,
                 overlap_words=50,
                 fallback_title=h_title
             )
@@ -548,17 +625,34 @@ async def process_book(book_id: int, qdrant: StandaloneQdrantIngestor, model: BG
 
             for child_idx, child_text in enumerate(child_slices, 1):
                 chunk_id = f"turath_c_{book_id}_{start_page}_{i}_{child_idx}"
+                previous_chunk_id = (
+                    f"turath_c_{book_id}_{start_page}_{i}_{child_idx - 1}"
+                    if child_idx > 1
+                    else None
+                )
+                next_chunk_id = (
+                    f"turath_c_{book_id}_{start_page}_{i}_{child_idx + 1}"
+                    if child_idx < len(child_slices)
+                    else None
+                )
+                child_start_page, child_end_page = resolve_child_page_range(
+                    child_text, start_page, end_page
+                )
                 enriched_text = f"السياق: [{context_prefix}]\n\nالنص: {child_text}"
 
                 chunks_to_embed.append(enriched_text)
                 points_payloads.append({
                     "chunk_id": chunk_id,
+                    "previous_chunk_id": previous_chunk_id,
+                    "next_chunk_id": next_chunk_id,
                     "parent_id": parent_id,
                     "book_id": book_id,
                     "child_index": child_idx,
                     "total_children": len(child_slices),
                     "start_page": start_page,
                     "end_page": end_page,
+                    "child_start_page": child_start_page,
+                    "child_end_page": child_end_page,
                     "chapter_title": h_title,
                     "next_chapter_title": next_h_title or "",
                     "hierarchy": [x for x in current_hierarchy if x],
@@ -566,14 +660,14 @@ async def process_book(book_id: int, qdrant: StandaloneQdrantIngestor, model: BG
                     "metadata": {
                         "book_title": title,
                         "author": author,
-                        "author_death": death,
+                        **({"author_death": death} if death else {}),
                         "category": category,
                         "sub_category": sub_category,
-                        "chapter_url": f"https://app.turath.io/book/{book_id}?page={start_page}"
+                        "source_url": f"/library?book={book_id}&page={child_start_page}",
                     }
                 })
 
-        logger.info(f"💠 Extracted {len(chunks_to_embed)} child chunks (400 words, 50 overlap). Starting BGE-M3 GPU Vectorization...")
+        logger.info(f"💠 Extracted {len(chunks_to_embed)} child chunks (300 words, 50 overlap). Starting BGE-M3 GPU Vectorization...")
 
         # 5. Generate BGE-M3 Embeddings (Dense + Sparse) on GPU
         all_points = []
@@ -635,6 +729,10 @@ def main():
 
     logger.info("⚡ Loading BGE-M3 model on GPU...")
     model = BGEM3FlagModel("BAAI/bge-m3", use_fp16=True)
+    if not QDRANT_API_KEY:
+        raise RuntimeError(
+            "QDRANT_API_KEY is missing. Add it as a Kaggle/Colab secret; do not hard-code it."
+        )
     qdrant = StandaloneQdrantIngestor(url=QDRANT_URL, api_key=QDRANT_API_KEY)
 
     loop = asyncio.get_event_loop()

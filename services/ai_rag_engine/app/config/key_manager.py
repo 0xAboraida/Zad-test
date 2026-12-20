@@ -17,12 +17,15 @@ Why a Key Manager?
 
 import asyncio
 import hashlib
+import logging
 import re
 import threading
 from collections import OrderedDict
 from contextvars import ContextVar, Token
 from typing import Dict, List, Optional, Tuple
 from services.ai_rag_engine.app.config.settings import settings
+
+logger = logging.getLogger(__name__)
 
 _GEMINI_KEY_PATTERN = re.compile(r"(?:AIza[0-9A-Za-z_-]{10,}|AQ\.[0-9A-Za-z_.-]{10,})")
 _VERTEX_CACHE_LOCK = threading.Lock()
@@ -130,6 +133,33 @@ def get_gemini_backend_kwargs(api_key: str, force_vertex: Optional[bool] = None)
     return {}
 
 
+def get_gemini_candidate_models(primary_model: Optional[str] = None) -> List[str]:
+    """Returns ordered, deduplicated Gemini model names starting with primary_model."""
+    primary = (primary_model or settings.LLM_MODEL_NAME or "gemini-3.5-flash-lite").strip()
+    raw_fallbacks = getattr(settings, "GEMINI_FALLBACK_MODELS", "") or ""
+    ordered: List[str] = []
+    seen: set[str] = set()
+    for name in [primary, *parse_api_keys(raw_fallbacks)]:
+        clean = name.strip()
+        if clean and clean not in seen:
+            seen.add(clean)
+            ordered.append(clean)
+    return ordered
+
+
+def get_gemini_extra_kwargs(
+    api_key: str,
+    model_name: str,
+    force_vertex: Optional[bool] = None,
+) -> Dict[str, object]:
+    """Builds common Gemini kwargs (thinking_budget=0 for non-lite models + explicit vertexai flag)."""
+    extra: Dict[str, object] = {}
+    if "lite" not in (model_name or "").lower():
+        extra["thinking_budget"] = 0
+    extra.update(get_gemini_backend_kwargs(api_key, force_vertex=force_vertex))
+    return extra
+
+
 def is_transient_gemini_error(
     exc: Optional[BaseException], safe_err_lower: Optional[str] = None
 ) -> bool:
@@ -187,6 +217,31 @@ async def call_with_aq_vertex_fallback(build_fn, invoke_fn, api_key: str):
             except Exception:
                 raise exc
         raise
+
+
+async def call_gemini_with_fallbacks(
+    build_fn,
+    invoke_fn,
+    api_key: str,
+    models: Optional[List[str]] = None,
+):
+    """Runs an async Gemini call across candidate Gemini models on transient 503/504 or 404 errors."""
+    candidates = models or get_gemini_candidate_models()
+    for idx, model_name in enumerate(candidates):
+        try:
+            return await call_with_aq_vertex_fallback(
+                lambda bk, m=model_name: build_fn(bk, m),
+                invoke_fn,
+                api_key,
+            )
+        except Exception as exc:
+            has_next = idx + 1 < len(candidates)
+            if has_next and (is_transient_gemini_error(exc) or is_model_not_found_error(exc)):
+                logger.warning(
+                    f"[GeminiFallback] Model '{model_name}' failed ({redact_api_keys(exc)[:140]}); trying '{candidates[idx + 1]}'."
+                )
+                continue
+            raise
 
 
 def redact_api_keys(value: object) -> str:

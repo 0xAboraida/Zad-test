@@ -15,6 +15,7 @@ from .cdn_fetcher import TurathCDNFetcher
 from .toc_parser import TurathTOCParser
 from .hierarchy_injector import TurathHierarchyInjector
 from .heading_slicer import TurathHeadingAnchorSlicer
+from .chunk_metadata import resolve_child_page_range, build_child_metadata
 from .turath_inspector import TurathBookInspector
 from ..storage.qdrant_client_manager import TurathQdrantManager
 from ..storage.collection_registry import TurathCollectionRegistry
@@ -54,6 +55,8 @@ class TurathChunkBatcher:
 
         # 1. Download book bundle
         book_meta, titletree, raw_pages = await self.fetcher.fetch_book_bundle(book_id)
+        if not book_meta.madhhab and "حنب" in (book_meta.sub_category or ""):
+            book_meta.madhhab = "الفقه الحنبلي"
 
         # 2. Determine Collection
         collection_name = target_collection or TurathCollectionRegistry.resolve_collection_for_book(
@@ -98,8 +101,8 @@ class TurathChunkBatcher:
                 # Clean raw HTML artifacts and preserve paragraph layout
                 clean_node_text = TurathBookInspector._clean_turath_text(node_text)
 
-                # Child chunking: 400 words per chunk with paragraph layout preserved
-                CHILD_WORD_SIZE = 400
+                # Child chunking: 300 words per chunk with paragraph layout preserved
+                CHILD_WORD_SIZE = 300
                 OVERLAP_SIZE = 50
 
                 child_slices = TurathBookInspector._chunk_preserving_paragraphs(
@@ -119,26 +122,56 @@ class TurathChunkBatcher:
 
                     chunk_id = f"turath_c_{book_id}_{node.start_page}_{idx}_{child_idx}"
                     point_uuid = str(uuid.uuid5(uuid.NAMESPACE_DNS, chunk_id))
+                    previous_chunk_id = (
+                        f"turath_c_{book_id}_{node.start_page}_{idx}_{child_idx - 1}"
+                        if child_idx > 1
+                        else None
+                    )
+                    next_chunk_id = (
+                        f"turath_c_{book_id}_{node.start_page}_{idx}_{child_idx + 1}"
+                        if child_idx < len(child_slices)
+                        else None
+                    )
+
+                    child_start_page, child_end_page = resolve_child_page_range(
+                        child_text,
+                        fallback_start=node.start_page,
+                        fallback_end=node.end_page,
+                    )
+                    descriptive_metadata = {
+                        "book_title": book_meta.title,
+                        "author": book_meta.author,
+                        "author_death": book_meta.author_death,
+                        "category": book_meta.category,
+                        "sub_category": getattr(book_meta, "sub_category", "") or book_meta.category,
+                    }
 
                     payload = {
+                        # Stable identifiers and retrieval/page fields.
                         "chunk_id": chunk_id,
+                        "previous_chunk_id": previous_chunk_id,
+                        "next_chunk_id": next_chunk_id,
                         "parent_id": parent_id,
                         "book_id": book_id,
                         "child_index": child_idx,
                         "total_children": len(child_slices),
+                        # Legacy chapter-level range (kept for backward compatibility).
                         "start_page": node.start_page,
                         "end_page": node.end_page,
+                        # Exact page range of this child chunk.
+                        "child_start_page": child_start_page,
+                        "child_end_page": child_end_page,
+                        # Content and hierarchy.
                         "chapter_title": node.title,
                         "hierarchy": node.hierarchy,
                         "content": child_text,
-                        "metadata": {
-                            "book_title": book_meta.title,
-                            "author": book_meta.author,
-                            "author_death": book_meta.author_death,
-                            "category": book_meta.category,
-                            "sub_category": getattr(book_meta, "sub_category", "") or book_meta.category,
-                            "chapter_url": f"https://app.turath.io/book/{book_id}?page={node.start_page}"
-                        }
+                        # Descriptive metadata is nested and contains no retrieval aliases.
+                        "metadata": build_child_metadata(
+                            book_meta=book_meta,
+                            book_id=book_id,
+                            child_start_page=child_start_page,
+                            existing=descriptive_metadata,
+                        ),
                     }
 
                     # Embedding (Dense + Sparse if embedder is injected)
@@ -184,8 +217,11 @@ class TurathChunkBatcher:
                 "success": True,
                 "book_id": book_id,
                 "title": book_meta.title,
+                "book_title": book_meta.title,
+                "author": book_meta.author,
                 "collection": collection_name,
-                "chunks_count": len(points_to_upload)
+                "chunks_count": len(points_to_upload),
+                "pages_count": len(raw_pages)
             }
 
         except Exception as e:

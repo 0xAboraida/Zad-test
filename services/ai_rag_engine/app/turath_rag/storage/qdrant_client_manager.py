@@ -133,7 +133,6 @@ class TurathQdrantManager:
             ("parent_id", models.PayloadSchemaType.KEYWORD),
             ("chunk_id", models.PayloadSchemaType.KEYWORD),
             ("metadata.domain", models.PayloadSchemaType.KEYWORD),
-            ("metadata.madhhab", models.PayloadSchemaType.KEYWORD),
             ("metadata.category", models.PayloadSchemaType.KEYWORD),
             ("metadata.sub_category", models.PayloadSchemaType.KEYWORD),
             ("metadata.author", models.PayloadSchemaType.KEYWORD),

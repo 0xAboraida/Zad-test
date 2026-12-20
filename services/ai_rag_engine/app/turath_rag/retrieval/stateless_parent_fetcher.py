@@ -14,6 +14,7 @@ from collections import OrderedDict
 
 from ..config import turath_config
 from ..models import RetrievedParentLive
+from ..reader_links import build_zad_reader_url
 from ..ingestion.heading_slicer import TurathHeadingAnchorSlicer
 
 logger = logging.getLogger(__name__)
@@ -74,6 +75,30 @@ class TurathStatelessParentFetcher:
             logger.warning(f"[TurathParentFetcher] Failed to fetch page {page} for book {book_id}: {e}")
 
         return ""
+
+    async def fetch_pages_window(
+        self,
+        book_id: int,
+        start_page: int,
+        end_page: int,
+    ) -> List[Tuple[int, str]]:
+        """Fetches a small page range concurrently and returns ``(page, labeled_text)``."""
+        if start_page > end_page:
+            return []
+        page_nums = list(range(max(1, int(start_page)), int(end_page) + 1))
+        client = self._get_client()
+        texts = await asyncio.gather(
+            *(self.fetch_page(client, book_id, page) for page in page_nums),
+            return_exceptions=True,
+        )
+        pages: List[Tuple[int, str]] = []
+        for page, raw in zip(page_nums, texts):
+            if not isinstance(raw, str) or not raw.strip():
+                continue
+            labeled = self.slicer.format_page_slice(raw, page)
+            if labeled:
+                pages.append((page, labeled))
+        return pages
 
     async def fetch_parent_content(
         self,
@@ -148,19 +173,32 @@ class TurathStatelessParentFetcher:
             end_p = p.get("end_page", start_p)
             c_title = p.get("chapter_title", "")
             next_c_title = p.get("next_chapter_title", "")
-            target_p = p.get("target_page")
+            target_p = p.get("target_page") or start_p
+            source_type = str(p.get("source_type") or "book").strip().lower()
+            source = p.get("source") or ""
+            external_url = p.get("url") or p.get("source_url") or ""
+            is_external = source_type in ("article", "fatwa") or bool(source) or bool(p.get("url"))
 
-            live_text = await self.fetch_parent_content(
-                book_id,
-                start_p,
-                end_p,
-                chapter_title=c_title,
-                next_chapter_title=next_c_title,
-                target_page=target_p
+            if is_external:
+                # Articles/fatwas already ship their full clean text in the payload.
+                final_content = p.get("fallback_content", "")
+            else:
+                live_text = await self.fetch_parent_content(
+                    book_id,
+                    start_p,
+                    end_p,
+                    chapter_title=c_title,
+                    next_chapter_title=next_c_title,
+                    target_page=target_p
+                )
+                # Fallback to child text if network request failed
+                final_content = live_text if live_text.strip() else p.get("fallback_content", "")
+
+            source_url = (
+                external_url
+                if is_external
+                else build_zad_reader_url(book_id, target_p)
             )
-
-            # Fallback to child text if network request failed
-            final_content = live_text if live_text.strip() else p.get("fallback_content", "")
 
             return RetrievedParentLive(
                 parent_id=p.get("parent_id", ""),
@@ -174,9 +212,17 @@ class TurathStatelessParentFetcher:
                 content=final_content,
                 best_child_score=p.get("best_score", 0.0),
                 triggered_by_chunk_ids=p.get("child_ids", []),
-                source_url=f"https://app.turath.io/book/{book_id}?page={start_p}",
+                source_url=source_url,
                 domain=p.get("domain", ""),
-                madhhab=p.get("madhhab", "")
+                madhhab=p.get("madhhab", ""),
+                matched_page=int(target_p or start_p),
+                snippet=p.get("snippet", ""),
+                source_type=source_type,
+                source=source,
+                date=p.get("date", "") or "",
+                tags=list(p.get("tags") or []),
+                collection=p.get("collection", "") or "",
+                url=external_url,
             )
 
         tasks = [process_single(p) for p in parents_data]

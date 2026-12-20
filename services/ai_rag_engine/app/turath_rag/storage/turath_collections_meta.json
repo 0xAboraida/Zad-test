@@ -5,5 +5,19 @@
     "cluster_id": "cluster_1",
     "icon": "⚖️",
     "description": "موسوعات وكتب الفقه الحنبلي المعتمدة (المغني لابن قدامة، الروض المربع، وغيرها)"
+  },
+  "c1_zad_fiqh_hanbali": {
+    "name": "c1_zad_fiqh_hanbali",
+    "arabic_name": "fiqh_hanbali",
+    "cluster_id": "cluster_1",
+    "icon": "Scale",
+    "description": ""
+  },
+  "c1_zad_fiqh": {
+    "name": "c1_zad_fiqh",
+    "arabic_name": "fiqh",
+    "cluster_id": "cluster_1",
+    "icon": "BookOpen",
+    "description": ""
   }
 }

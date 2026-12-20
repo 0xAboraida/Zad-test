@@ -54,6 +54,7 @@ HYB_TAG = f"{MAGENTA}[HybridSearch]{RESET}"
 EMB_TAG = f"{CYAN}[Embedding]{RESET}"
 
 from typing import AsyncGenerator, Optional, List, Dict, Any, Tuple, Union
+import asyncio
 import datetime
 
 from services.ai_rag_engine.app.pipeline.preprocessing.question_preprocessing.query_preprocessor import (
@@ -68,7 +69,10 @@ from services.ai_rag_engine.app.pipeline.retrieval.retrieval_service import (
 )
 from services.ai_rag_engine.app.pipeline.generation.llm_service import llm_service
 from services.ai_rag_engine.app.pipeline.memory_service import memory_service
-from services.ai_rag_engine.app.config.engine_runtime import engine_manager
+from services.ai_rag_engine.app.config.engine_runtime import (
+    engine_manager,
+    VALID_RETRIEVAL_MODES,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -80,6 +84,92 @@ class PipelineOrchestrator:
         self.retrieval_service = retrieval_service
         self.llm_service = llm_service
 
+    async def _retrieve_via_turath_child_windows(
+        self,
+        queries: List[str],
+        domain: str,
+        madhhab: Optional[str] = None,
+        author: Optional[Any] = None,
+        source_book: Optional[Any] = None,
+        multi_filters: Optional[List[Dict[str, Any]]] = None,
+        custom_filters: Optional[Dict[str, Any]] = None,
+        target_collection: Optional[str] = None,
+    ) -> List[Any]:
+        """Retrieves focused child+neighbour windows from Turath (Phase 2 path)."""
+        try:
+            from services.ai_rag_engine.app.turath_rag.api.routes import fanout_retriever, cluster_reg
+            from services.ai_rag_engine.app.models.embedding_models.factory import get_embedding_model
+            from services.ai_rag_engine.app.turath_rag.config import turath_config
+            from services.ai_rag_engine.app.turath_rag.retrieval.child_window_retriever import (
+                TurathChildWindowRetriever,
+            )
+
+            fanout_retriever.cluster_managers = cluster_reg.get_all_managers()
+            retriever = TurathChildWindowRetriever(
+                cluster_managers=fanout_retriever.cluster_managers,
+                parent_fetcher=fanout_retriever.parent_fetcher,
+            )
+            embedder = get_embedding_model()
+
+            all_windows: List[Any] = []
+            seen_chunk_ids: set = set()
+
+            for i, q in enumerate(queries):
+                q_filters = (multi_filters[i] if multi_filters and i < len(multi_filters) else {}) or {}
+                if custom_filters:
+                    q_filters.update(custom_filters)
+
+                cur_author = q_filters.get("metadata.author") or q_filters.get("author") or author
+                cur_book = (
+                    q_filters.get("metadata.book_title")
+                    or q_filters.get("book_title")
+                    or q_filters.get("source_book")
+                    or source_book
+                )
+                cur_madhhab = q_filters.get("metadata.madhhab") or q_filters.get("madhhab") or madhhab
+                cur_book_id = q_filters.get("book_id")
+                if cur_book_id is not None and not isinstance(cur_book_id, int):
+                    try:
+                        cur_book_id = int(cur_book_id)
+                    except (TypeError, ValueError):
+                        pass
+
+                try:
+                    if hasattr(embedder, "aembed_query"):
+                        emb_res = await embedder.aembed_query(q)
+                    else:
+                        emb_res = await asyncio.to_thread(embedder.embed_query, q)
+                    dense_vec = emb_res.dense
+                    sparse_vec = getattr(emb_res, "sparse", None)
+                except Exception as ee:
+                    logger.warning(f"[Orchestrator-Turath] Embedding error: {ee}. Using zero-vector.")
+                    dense_vec = [0.0] * turath_config.dense_vector_size
+                    sparse_vec = None
+
+                windows = await retriever.retrieve(
+                    query=q,
+                    dense_query=dense_vec,
+                    sparse_query=sparse_vec,
+                    domain=domain,
+                    madhhab=cur_madhhab,
+                    author=cur_author,
+                    book_title=cur_book,
+                    book_id=cur_book_id,
+                    target_collection=target_collection,
+                )
+                for window in windows:
+                    key = getattr(window, "chunk_id", "") or getattr(window, "parent_id", "")
+                    if key and key in seen_chunk_ids:
+                        continue
+                    if key:
+                        seen_chunk_ids.add(key)
+                    all_windows.append(window)
+
+            return all_windows
+        except Exception as e:
+            logger.error(f"[Orchestrator] Turath child-window retrieval error: {e}", exc_info=True)
+            raise
+
     async def _retrieve_via_turath(
         self,
         queries: List[str],
@@ -89,12 +179,27 @@ class PipelineOrchestrator:
         source_book: Optional[Any] = None,
         multi_filters: Optional[List[Dict[str, Any]]] = None,
         custom_filters: Optional[Dict[str, Any]] = None,
-        top_k: int = 5
+        top_k: int = 5,
+        retrieval_mode: str = "parent",
+        target_collection: Optional[str] = None,
     ) -> List[Any]:
         """
         Retrieves live parent chapters from Turath Stateless Multi-Cluster RAG (0% Mongo footprint).
         Converts RetrievedParentLive into RetrievedParent so downstream LLM generation works seamlessly.
+        When ``retrieval_mode='child_windows'`` it delegates to the focused window path.
         """
+        if (retrieval_mode or "parent").strip().lower() == "child_windows":
+            return await self._retrieve_via_turath_child_windows(
+                queries=queries,
+                domain=domain,
+                madhhab=madhhab,
+                author=author,
+                source_book=source_book,
+                multi_filters=multi_filters,
+                custom_filters=custom_filters,
+                target_collection=target_collection,
+            )
+
         try:
             from services.ai_rag_engine.app.turath_rag.api.routes import fanout_retriever, cluster_reg
             from services.ai_rag_engine.app.models.embedding_models.factory import get_embedding_model
@@ -124,19 +229,23 @@ class PipelineOrchestrator:
                     else:
                         emb_res = await asyncio.to_thread(embedder.embed_query, q)
                     dense_vec = emb_res.dense
+                    sparse_vec = getattr(emb_res, "sparse", None)
                 except Exception as ee:
                     logger.warning(f"[Orchestrator-Turath] Embedding error: {ee}. Using zero-vector.")
                     dense_vec = [0.0] * turath_config.dense_vector_size
+                    sparse_vec = None
 
                 live_parents, children, logs = await fanout_retriever.retrieve(
                     query=q,
                     dense_query=dense_vec,
+                    sparse_query=sparse_vec,
                     domain=domain,
                     madhhab=cur_madhhab,
                     author=cur_author,
                     book_title=cur_book,
                     book_id=cur_book_id,
-                    parent_top_k=top_k
+                    parent_top_k=top_k,
+                    target_collection=target_collection,
                 )
 
                 for lp in live_parents:
@@ -145,26 +254,59 @@ class PipelineOrchestrator:
                         continue
                     seen_parent_ids.add(p_id)
 
+                    source_type = getattr(lp, "source_type", "book") or "book"
+                    is_external = source_type in ("article", "fatwa") or bool(getattr(lp, "source", ""))
+                    external_source_url = (
+                        getattr(lp, "source_url", "")
+                        or getattr(lp, "url", "")
+                        or ""
+                    )
+                    live_metadata: Dict[str, Any] = {
+                        "book_title": lp.book_title,
+                        "author": lp.author,
+                        "chapter_title": lp.chapter_title,
+                        "hierarchy": lp.hierarchy,
+                        "source_url": external_source_url if is_external else lp.source_url,
+                        "domain": lp.domain or domain,
+                        "madhhab": lp.madhhab or madhhab,
+                        "source_type": source_type,
+                        "engine": "turath_article" if source_type == "article" else "turath_stateless",
+                    }
+                    if source_type == "article":
+                        # Salafi Da'wah articles: preserve unified external metadata.
+                        from services.ai_rag_engine.app.turath_rag.storage.collection_registry import (
+                            TurathCollectionRegistry,
+                        )
+
+                        live_metadata.update(
+                            {
+                                "source": getattr(lp, "source", "") or "",
+                                "url": external_source_url,
+                                "date": getattr(lp, "date", "") or "",
+                                "tags": getattr(lp, "tags", None) or [],
+                                "collection": getattr(lp, "collection", "") or TurathCollectionRegistry.get_salafi_dawah_collection(),
+                            }
+                        )
+                    if not is_external:
+                        live_metadata.update(
+                            {
+                                "start_page": lp.start_page,
+                                "end_page": lp.end_page,
+                                "page_id": lp.matched_page or lp.start_page,
+                                "book_id": lp.book_id,
+                            }
+                        )
+                    if lp.snippet:
+                        live_metadata["snippet"] = lp.snippet
+
                     all_parents.append(
                         RetrievedParent(
                             parent_id=p_id,
                             content=lp.content,
                             original_content=lp.content,
-                            metadata={
-                                "book_title": lp.book_title,
-                                "author": lp.author,
-                                "chapter_title": lp.chapter_title,
-                                "hierarchy": lp.hierarchy,
-                                "start_page": lp.start_page,
-                                "end_page": lp.end_page,
-                                "source_url": lp.source_url,
-                                "domain": lp.domain or domain,
-                                "madhhab": lp.madhhab or madhhab,
-                                "book_id": lp.book_id,
-                                "engine": "turath_stateless"
-                            },
+                            metadata=live_metadata,
                             best_child_score=float(lp.best_child_score),
-                            triggered_by=lp.triggered_by_chunk_ids
+                            triggered_by=lp.triggered_by_chunk_ids,
                         )
                     )
 
@@ -185,6 +327,23 @@ class PipelineOrchestrator:
         if classification.intent == "OUT_OF_SCOPE":
             return "أعتذر منك، أنا مساعد متخصص حصراً في العلوم الشرعية والتراث الإسلامي، ولا أستطيع الإجابة عن الموضوعات العامة أو التقنية والدنيوية الخارجة عن هذا التخصص."
         return "سؤالك غير واضح أو تنقصه بعض التفاصيل. أرجو منك توضيح مسألتك أو ذكر مزيد من التفاصيل لأتمكن من إفادتك بدقة."
+
+    @staticmethod
+    def _apply_forced_book_filter(
+        multi_filters: Optional[List[Dict[str, Any]]],
+        book_id: Optional[int],
+    ) -> List[Dict[str, Any]]:
+        """Injects a forced Turath ``book_id`` filter into every query filter map."""
+        if book_id is None:
+            return multi_filters or [{}]
+        try:
+            forced_book_id = int(book_id)
+        except (TypeError, ValueError):
+            return multi_filters or [{}]
+        filters = [dict(f or {}) for f in (multi_filters or [])] or [{}]
+        for f in filters:
+            f["book_id"] = forced_book_id
+        return filters
 
     @staticmethod
     def _extract_book_titles(parents: List[Any]) -> List[str]:
@@ -209,13 +368,84 @@ class PipelineOrchestrator:
                 "hierarchy": (getattr(p, "metadata", None) or {}).get("hierarchy", []),
                 "start_page": (getattr(p, "metadata", None) or {}).get("start_page", 1),
                 "end_page": (getattr(p, "metadata", None) or {}).get("end_page", 1),
+                "page_id": (getattr(p, "metadata", None) or {}).get("page_id"),
+                "snippet": (getattr(p, "metadata", None) or {}).get("snippet"),
+                "chunk_id": getattr(p, "chunk_id", "") or (getattr(p, "metadata", None) or {}).get("chunk_id"),
                 "source_url": (getattr(p, "metadata", None) or {}).get("source_url", ""),
+                "source_type": (getattr(p, "metadata", None) or {}).get("source_type", "book"),
+                "source": (getattr(p, "metadata", None) or {}).get("source"),
+                "date": (getattr(p, "metadata", None) or {}).get("date"),
+                "tags": (getattr(p, "metadata", None) or {}).get("tags"),
                 "score": round(float(getattr(p, "best_child_score", 0.0)), 4),
                 "engine": (getattr(p, "metadata", None) or {}).get("engine", engine_used),
                 "content": getattr(p, "content", ""),
             }
             for p in (parents or [])
         ]
+
+    def _resolve_retrieval_mode(self, requested: Optional[str]) -> str:
+        """Normalizes request/runtime retrieval mode; defaults to legacy 'parent'."""
+        if requested is not None and str(requested).strip():
+            candidate = str(requested).strip().lower()
+            if candidate in VALID_RETRIEVAL_MODES:
+                return candidate
+            logger.warning(
+                f"{ORCH_TAG} Invalid retrieval_mode '{requested}'. Falling back to runtime mode."
+            )
+        runtime_mode = str(engine_manager.get_retrieval_mode() or "parent").strip().lower()
+        return runtime_mode if runtime_mode in VALID_RETRIEVAL_MODES else "parent"
+
+    @staticmethod
+    def _resolve_source_scope_collection(source_scope: Optional[str]) -> Optional[str]:
+        """Maps an explicit retrieval ``source_scope`` to its Qdrant collection.
+
+        Phase 7: ``source_scope='salafi_dawah'`` restricts retrieval to the Salafi
+        Da'wah collection, only while ``ENABLE_SALAFI_DAWAH`` is enabled. Any other
+        value (or the default ``None``) leaves normal routing untouched.
+        """
+        scope = (source_scope or "").strip().lower()
+        if scope not in ("salafi_dawah", "salafi", "دعوي", "الدعوة السلفية"):
+            return None
+        if not getattr(settings, "ENABLE_SALAFI_DAWAH", False):
+            logger.info(
+                f"{ORCH_TAG} source_scope='{source_scope}' ignored because ENABLE_SALAFI_DAWAH is disabled."
+            )
+            return None
+        from services.ai_rag_engine.app.turath_rag.storage.collection_registry import (
+            TurathCollectionRegistry,
+        )
+
+        return TurathCollectionRegistry.get_salafi_dawah_collection()
+
+    async def _retrieve_fatwa_parents(
+        self,
+        query: str,
+        *,
+        book_id: Optional[int] = None,
+        source_scope: Optional[str] = None,
+    ) -> List[Any]:
+        """Fetches external fatwa results when ``ENABLE_FATWA_MCP`` is enabled.
+
+        Phase 6: runs after classification alongside the main retrieval and fails
+        quietly per site so the core RAG pipeline never breaks. Disabled for
+        book-scoped requests and explicit external source scopes.
+        """
+        if book_id is not None or source_scope:
+            return []
+        if not getattr(settings, "ENABLE_FATWA_MCP", False):
+            return []
+        try:
+            from services.ai_rag_engine.app.integrations.fatwa_mcp import fatwa_service
+
+            if not fatwa_service.enabled:
+                return []
+            results = await fatwa_service.search(query)
+            if results:
+                logger.info(f"{ORCH_TAG} Fatwa MCP merged {len(results)} external source(s).")
+            return results or []
+        except Exception as exc:  # noqa: BLE001 - external tools fail quietly
+            logger.warning(f"{ORCH_TAG} Fatwa MCP skipped quietly: {exc}")
+            return []
 
     async def _run_retrieval_by_mode(
         self,
@@ -224,14 +454,40 @@ class PipelineOrchestrator:
         global_madhhab: Optional[str],
         multi_filters: List[Dict[str, Any]],
         preferred_engine: Optional[str] = None,
-    ) -> Tuple[List[Any], str]:
+        retrieval_mode: Optional[str] = None,
+        source_scope: Optional[str] = None,
+    ) -> Tuple[List[Any], str, str]:
         active_mode = (preferred_engine or engine_manager.get_mode()).lower().strip()
-        if active_mode == "turath":
-            logger.info(f"{ORCH_TAG} [STEP 5] ⚡ TURATH STATELESS RETRIEVAL (0% Mongo)")
-            parents = await self._retrieve_via_turath(
-                queries=search_queries, domain=domain, madhhab=global_madhhab, multi_filters=multi_filters
+        resolved_retrieval_mode = self._resolve_retrieval_mode(retrieval_mode)
+        scoped_collection = self._resolve_source_scope_collection(source_scope)
+
+        if scoped_collection:
+            logger.info(
+                f"{ORCH_TAG} [STEP 5] 🕌 SCOPED TURATH RETRIEVAL | collection={scoped_collection} "
+                f"| mode={resolved_retrieval_mode}"
             )
-            return parents, "turath"
+            parents = await self._retrieve_via_turath(
+                queries=search_queries,
+                domain=domain,
+                madhhab=global_madhhab,
+                multi_filters=multi_filters,
+                retrieval_mode=resolved_retrieval_mode,
+                target_collection=scoped_collection,
+            )
+            return parents, "turath", resolved_retrieval_mode
+
+        if active_mode == "turath":
+            logger.info(
+                f"{ORCH_TAG} [STEP 5] ⚡ TURATH STATELESS RETRIEVAL (0% Mongo) | mode={resolved_retrieval_mode}"
+            )
+            parents = await self._retrieve_via_turath(
+                queries=search_queries,
+                domain=domain,
+                madhhab=global_madhhab,
+                multi_filters=multi_filters,
+                retrieval_mode=resolved_retrieval_mode,
+            )
+            return parents, "turath", resolved_retrieval_mode
 
         if active_mode == "mongo":
             logger.info(f"{ORCH_TAG} [STEP 5] 🍃 MONGO HYBRID RETRIEVAL")
@@ -242,12 +498,18 @@ class PipelineOrchestrator:
                 custom_filters=None,
                 multi_filters=multi_filters,
             )
-            return parents, "mongo"
+            return parents, "mongo", "parent"
 
-        logger.info(f"{ORCH_TAG} [STEP 5] 🛡️ AUTO-ROUTER RETRIEVAL (Primary: Turath, Fallback: Mongo)")
+        logger.info(
+            f"{ORCH_TAG} [STEP 5] 🛡️ AUTO-ROUTER RETRIEVAL (Primary: Turath, Fallback: Mongo) | mode={resolved_retrieval_mode}"
+        )
         try:
             parents = await self._retrieve_via_turath(
-                queries=search_queries, domain=domain, madhhab=global_madhhab, multi_filters=multi_filters
+                queries=search_queries,
+                domain=domain,
+                madhhab=global_madhhab,
+                multi_filters=multi_filters,
+                retrieval_mode=resolved_retrieval_mode,
             )
             if not parents:
                 logger.warning(f"{ORCH_TAG} [Auto-Router] Turath returned 0 results. Triggering automatic Fallback to Mongo!")
@@ -258,8 +520,8 @@ class PipelineOrchestrator:
                     custom_filters=None,
                     multi_filters=multi_filters,
                 )
-                return parents, "mongo (fallback)"
-            return parents, "turath"
+                return parents, "mongo (fallback)", "parent"
+            return parents, "turath", resolved_retrieval_mode
         except Exception as err:
             logger.warning(f"{ORCH_TAG} [Auto-Router] Turath error ({err}). Triggering automatic Fallback to Mongo!")
             parents = await self.retrieval_service.retrieve_multi(
@@ -269,7 +531,7 @@ class PipelineOrchestrator:
                 custom_filters=None,
                 multi_filters=multi_filters,
             )
-            return parents, "mongo (fallback)"
+            return parents, "mongo (fallback)", "parent"
 
     async def _build_search_plan(
         self,
@@ -359,6 +621,9 @@ class PipelineOrchestrator:
         session_id: Optional[Union[int, str]] = None,
         response_mode: str = "student",
         preferred_engine: Optional[str] = None,
+        retrieval_mode: Optional[str] = None,
+        book_id: Optional[int] = None,
+        source_scope: Optional[str] = None,
     ) -> AsyncGenerator[dict, None]:
         """Streams real-time pipeline stages, retrieved source book titles, and LLM tokens."""
         global_start_time = time.time()
@@ -413,6 +678,8 @@ class PipelineOrchestrator:
                 yield {"event": "complete", "data": early_resp}
                 return
 
+            multi_filters = self._apply_forced_book_filter(multi_filters, book_id)
+
             yield {
                 "event": "stage",
                 "step": "retrieve",
@@ -420,13 +687,23 @@ class PipelineOrchestrator:
                 "label": f"المجال: {domain} — جاري البحث في أمهات كتب التراث…",
             }
 
-            parents, engine_used = await self._run_retrieval_by_mode(
+            parents, engine_used, retrieval_mode_used = await self._run_retrieval_by_mode(
                 search_queries=search_queries,
                 domain=domain,
                 global_madhhab=global_madhhab,
                 multi_filters=multi_filters,
                 preferred_engine=preferred_engine,
+                retrieval_mode=retrieval_mode,
+                source_scope=source_scope,
             )
+
+            fatwa_parents = await self._retrieve_fatwa_parents(
+                query,
+                book_id=book_id,
+                source_scope=source_scope,
+            )
+            if fatwa_parents:
+                parents = list(parents or []) + fatwa_parents
 
             if not parents:
                 apology_msg = "عذراً، لم أتمكن من العثور على معلومات دقيقة في المصادر والكتب المعتمدة لدي للإجابة على هذا السؤال."
@@ -440,6 +717,7 @@ class PipelineOrchestrator:
                         "domain": domain,
                         "response_mode": response_mode,
                         "context": [],
+                        "retrieval_mode_used": retrieval_mode_used,
                     },
                 }
                 return
@@ -472,6 +750,7 @@ class PipelineOrchestrator:
                         await memory_service.add_interaction(session_id, query, response_data.get("answer", ""))
                     if isinstance(response_data, dict):
                         response_data["engine_used"] = engine_used
+                        response_data["retrieval_mode_used"] = retrieval_mode_used
                         if settings.RETURN_CONTEXT_CHUNKS:
                             response_data["context"] = self._build_context_items(parents, engine_used)
                     logger.info(
@@ -492,7 +771,15 @@ class PipelineOrchestrator:
             }
 
     async def generate_chat_response(
-        self, query: str, domain: str, session_id: Optional[Union[int, str]] = None, response_mode: str = "student", preferred_engine: Optional[str] = None
+        self,
+        query: str,
+        domain: str,
+        session_id: Optional[Union[int, str]] = None,
+        response_mode: str = "student",
+        preferred_engine: Optional[str] = None,
+        retrieval_mode: Optional[str] = None,
+        book_id: Optional[int] = None,
+        source_scope: Optional[str] = None,
     ) -> dict:
         logger.info(f"\n{'=' * 70}")
         logger.info(f"{ORCH_TAG} NEW CHAT REQUEST")
@@ -568,15 +855,27 @@ class PipelineOrchestrator:
             if early_resp is not None:
                 return early_resp
 
+            multi_filters = self._apply_forced_book_filter(multi_filters, book_id)
+
             # Step 5: Retrieval (Dynamic routing based on runtime engine mode)
             retrieval_start_time = time.time()
-            parents, engine_used = await self._run_retrieval_by_mode(
+            parents, engine_used, retrieval_mode_used = await self._run_retrieval_by_mode(
                 search_queries=search_queries,
                 domain=domain,
                 global_madhhab=global_madhhab,
                 multi_filters=multi_filters,
                 preferred_engine=preferred_engine,
+                retrieval_mode=retrieval_mode,
+                source_scope=source_scope,
             )
+
+            fatwa_parents = await self._retrieve_fatwa_parents(
+                query,
+                book_id=book_id,
+                source_scope=source_scope,
+            )
+            if fatwa_parents:
+                parents = list(parents or []) + fatwa_parents
 
             logger.info(f"      {TIMER_TAG} Total Retrieval Pipeline took {time.time() - retrieval_start_time:.2f}s")
             logger.info(f"      {RET_TAG} Found {len(parents) if parents else 0} parent context chunks.")
@@ -598,7 +897,14 @@ class PipelineOrchestrator:
                 apology_msg = "عذراً، لم أتمكن من العثور على معلومات دقيقة في المصادر والكتب المعتمدة لدي للإجابة على هذا السؤال."
                 if session_id:
                     await memory_service.add_interaction(session_id, query, apology_msg)
-                return {"answer": apology_msg, "citations": {}, "domain": domain, "response_mode": response_mode, "context": []}
+                return {
+                    "answer": apology_msg,
+                    "citations": {},
+                    "domain": domain,
+                    "response_mode": response_mode,
+                    "context": [],
+                    "retrieval_mode_used": retrieval_mode_used,
+                }
 
             logger.info("-" * 70)
 
@@ -626,6 +932,7 @@ class PipelineOrchestrator:
 
             if isinstance(response_data, dict):
                 response_data["engine_used"] = engine_used
+                response_data["retrieval_mode_used"] = retrieval_mode_used
                 response_data["context"] = self._build_context_items(parents, engine_used)
             return response_data
 

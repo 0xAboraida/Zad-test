@@ -16,6 +16,7 @@ def get_llm_model(
     model_type: ModelType = ModelType.GEMINI,
     api_key: str = None,
     force_vertex: Optional[bool] = None,
+    model_name: Optional[str] = None,
 ) -> LLMModel:
     """
     Factory method to retrieve the appropriate LLM model instance.
@@ -31,7 +32,11 @@ def get_llm_model(
         from services.ai_rag_engine.app.config.key_manager import gemini_key_manager
 
         key_to_use = api_key if api_key else gemini_key_manager.get_next_key()
-        return GeminiLLMModel(api_key=key_to_use, force_vertex=force_vertex)
+        return GeminiLLMModel(
+            api_key=key_to_use,
+            force_vertex=force_vertex,
+            model_name=model_name,
+        )
     elif model_type == ModelType.MISTRAL:
         from .mistral_model import MistralLLMModel
 

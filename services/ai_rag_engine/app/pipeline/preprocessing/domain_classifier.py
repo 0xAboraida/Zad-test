@@ -9,10 +9,11 @@ from typing import Any, Literal, Optional
 from services.ai_rag_engine.app.config.settings import settings
 from services.ai_rag_engine.app.config.key_manager import (
     UserApiKeyError,
-    call_with_aq_vertex_fallback,
+    call_gemini_with_fallbacks,
     classify_user_key_exception,
     gemini_key_manager,
-    get_gemini_backend_kwargs,
+    get_gemini_candidate_models,
+    get_gemini_extra_kwargs,
     invoke_sync_with_timeout,
     is_model_not_found_error,
     is_transient_gemini_error,
@@ -175,26 +176,20 @@ class ZadIntentClassifier:
         if not valid_keys and all_keys:
             valid_keys = all_keys
 
-        # Models with thinking/reasoning like Gemini 3.6/2.5 Flash need thinking_budget=0 to prevent 1000+ token internal reasoning delay
-        extra_kwargs = {}
-        if "lite" not in settings.LLM_MODEL_NAME.lower():
-            extra_kwargs["thinking_budget"] = 0
-
         for key in valid_keys:
             try:
                 llm = ChatGoogleGenerativeAI(
                     model=settings.LLM_MODEL_NAME,
                     google_api_key=key,
                     max_retries=0,
-                    request_timeout=15,
+                    request_timeout=20,
                     safety_settings={
                         HarmCategory.HARM_CATEGORY_HARASSMENT: HarmBlockThreshold.BLOCK_NONE,
                         HarmCategory.HARM_CATEGORY_HATE_SPEECH: HarmBlockThreshold.BLOCK_NONE,
                         HarmCategory.HARM_CATEGORY_SEXUALLY_EXPLICIT: HarmBlockThreshold.BLOCK_NONE,
                         HarmCategory.HARM_CATEGORY_DANGEROUS_CONTENT: HarmBlockThreshold.BLOCK_NONE,
                     },
-                    **extra_kwargs,
-                    **get_gemini_backend_kwargs(key),
+                    **get_gemini_extra_kwargs(key, settings.LLM_MODEL_NAME),
                 )
                 # Initialize Structured Output ONCE per key!
                 self.models.append(llm.with_structured_output(ZadClassificationResult))
@@ -212,26 +207,39 @@ class ZadIntentClassifier:
     _user_cache_lock = threading.Lock()
     _USER_CACHE_MAX = 64
 
-    def _get_user_structured_model(self, api_key: str, force_vertex: Optional[bool] = None) -> Any:
+    def _get_user_structured_model(
+        self,
+        api_key: str,
+        force_vertex: Optional[bool] = None,
+        model_name: Optional[str] = None,
+    ) -> Any:
         use_vertex = is_vertex_express_key(api_key) if force_vertex is None else force_vertex
-        key_hash = hashlib.sha256(f"{int(use_vertex)}:{api_key}".encode("utf-8")).hexdigest()
+        target_model = (
+            model_name
+            or getattr(self, "actual_model_name", None)
+            or getattr(self, "model_name", None)
+            or settings.LLM_MODEL_NAME
+        )
+        key_hash = hashlib.sha256(
+            f"{int(use_vertex)}:{target_model}:{api_key}".encode("utf-8")
+        ).hexdigest()
         with self._user_cache_lock:
             cached = self._user_models_cache.get(key_hash)
             if cached is not None:
                 self._user_models_cache.move_to_end(key_hash)
                 return cached
 
-        model_name = getattr(self, "actual_model_name", None) or getattr(self, "model_name", None) or settings.LLM_MODEL_NAME
-        extra_kwargs: dict[str, Any] = {}
-        if "lite" not in model_name.lower():
-            extra_kwargs["thinking_budget"] = 0
-        extra_kwargs.update(get_gemini_backend_kwargs(api_key, force_vertex=use_vertex))
+        extra_kwargs = get_gemini_extra_kwargs(
+            api_key,
+            target_model,
+            force_vertex=use_vertex,
+        )
 
         llm = ChatGoogleGenerativeAI(
-            model=model_name,
+            model=target_model,
             google_api_key=api_key,
             max_retries=0,
-            request_timeout=15,
+            request_timeout=20,
             safety_settings={
                 HarmCategory.HARM_CATEGORY_HARASSMENT: HarmBlockThreshold.BLOCK_NONE,
                 HarmCategory.HARM_CATEGORY_HATE_SPEECH: HarmBlockThreshold.BLOCK_NONE,
@@ -269,12 +277,13 @@ class ZadIntentClassifier:
             last_exc: Optional[Exception] = None
             for i, key in enumerate(user_keys):
                 try:
-                    result: ZadClassificationResult = await call_with_aq_vertex_fallback(
-                        lambda bk: self._get_user_structured_model(
-                            key,
+                    result: ZadClassificationResult = await call_gemini_with_fallbacks(
+                        lambda bk, model_name, k=key: self._get_user_structured_model(
+                            k,
                             force_vertex=bool(bk.get("vertexai")) if "vertexai" in bk else None,
+                            model_name=model_name,
                         ),
-                        lambda model: invoke_sync_with_timeout(model.invoke, messages, timeout=18.0),
+                        lambda model: invoke_sync_with_timeout(model.invoke, messages, timeout=22.0),
                         key,
                     )
                     return self._finalize_result(result)
@@ -299,7 +308,7 @@ class ZadIntentClassifier:
 
                 try:
                     result: ZadClassificationResult = await invoke_sync_with_timeout(
-                        model.invoke, messages, timeout=18.0
+                        model.invoke, messages, timeout=22.0
                     )
                     return self._finalize_result(result)
                 except Exception as e:
@@ -310,10 +319,31 @@ class ZadIntentClassifier:
                         transient_failures += 1
                         if transient_failures >= 2 and i + 1 < len(self.models):
                             logger.warning(
-                                "[ZadClassifier] Multiple transient Gemini failures; falling back early."
+                                "[ZadClassifier] Multiple transient Gemini failures; trying backup Gemini models."
                             )
                             break
                     continue
+
+            backup_models = get_gemini_candidate_models()[1:]
+            server_keys = [k for k in gemini_key_manager.get_all_keys() if k and k.strip()]
+            if backup_models and server_keys:
+                backup_key = server_keys[start_idx % len(server_keys)]
+                try:
+                    result = await call_gemini_with_fallbacks(
+                        lambda bk, model_name, k=backup_key: self._get_user_structured_model(
+                            k,
+                            force_vertex=bool(bk.get("vertexai")) if "vertexai" in bk else None,
+                            model_name=model_name,
+                        ),
+                        lambda model: invoke_sync_with_timeout(model.invoke, messages, timeout=22.0),
+                        backup_key,
+                        models=backup_models,
+                    )
+                    return self._finalize_result(result)
+                except Exception as backup_err:
+                    logger.warning(
+                        f"[ZadClassifier] Backup Gemini models failed: {redact_api_keys(backup_err)[:180]}"
+                    )
 
         # ── Groq Fallback ───────────────────────────────────────────────────
         if settings.GROQ_API_KEY:

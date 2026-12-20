@@ -1,23 +1,30 @@
 from typing import AsyncGenerator, Optional
 from langchain_google_genai import ChatGoogleGenerativeAI
 from services.ai_rag_engine.app.config.settings import settings
-from services.ai_rag_engine.app.config.key_manager import get_gemini_backend_kwargs
+from services.ai_rag_engine.app.config.key_manager import get_gemini_extra_kwargs
 from .base import LLMModel
 
 class GeminiLLMModel(LLMModel):
     """
     Implementation of LLMModel for Google Gemini using Langchain.
     """
-    def __init__(self, api_key: str, force_vertex: Optional[bool] = None):
+    def __init__(
+        self,
+        api_key: str,
+        force_vertex: Optional[bool] = None,
+        model_name: Optional[str] = None,
+    ):
         super().__init__()
         from langchain_google_genai import HarmCategory, HarmBlockThreshold
-        extra_kwargs = {}
-        if "lite" not in settings.LLM_MODEL_NAME.lower():
-            extra_kwargs["thinking_budget"] = 0
-        extra_kwargs.update(get_gemini_backend_kwargs(api_key, force_vertex=force_vertex))
+        target_model = (model_name or settings.LLM_MODEL_NAME).strip()
+        extra_kwargs = get_gemini_extra_kwargs(
+            api_key,
+            target_model,
+            force_vertex=force_vertex,
+        )
 
         self._client = ChatGoogleGenerativeAI(
-            model=settings.LLM_MODEL_NAME,
+            model=target_model,
             google_api_key=api_key,
             streaming=True,
             safety_settings={

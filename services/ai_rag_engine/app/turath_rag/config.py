@@ -37,6 +37,7 @@ class TurathRAGConfig:
     default_child_top_k: int = 15
     default_parent_top_k: int = 5
     rrf_k: int = 60
+    use_sparse: bool = os.getenv("TURATH_USE_SPARSE", "true").strip().lower() in ("1", "true", "yes", "on")
     
     # Quantization & Memory Efficiency
     enable_scalar_quantization: bool = True

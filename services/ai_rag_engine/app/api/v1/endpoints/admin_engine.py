@@ -33,16 +33,25 @@ class TestQueryRequest(BaseModel):
     domain: Optional[str] = "فقه"
     engine: Optional[str] = Field("turath", description="'turath' or 'mongo'")
     response_mode: Optional[str] = "student"
+    retrieval_mode: Optional[str] = Field(
+        None,
+        description="Optional retrieval mode override: 'parent' or 'child_windows'",
+    )
 
 
 class CompareQueryRequest(BaseModel):
     query: str
     domain: Optional[str] = "فقه"
     response_mode: Optional[str] = "student"
+    retrieval_mode: Optional[str] = None
 
 
 class SetRerankerRequest(BaseModel):
     enabled: bool
+
+
+class SetRetrievalModeRequest(BaseModel):
+    mode: str = Field(..., description="Retrieval mode: 'parent' or 'child_windows'")
 
 
 @router.get("/status")
@@ -65,6 +74,9 @@ async def get_engine_status():
         "status": "success",
         "engine_mode": status_info["active_mode"],
         "use_reranker": status_info.get("use_reranker", False),
+        "retrieval_mode": status_info.get("retrieval_mode", "parent"),
+        "valid_retrieval_modes": status_info.get("valid_retrieval_modes", []),
+        "retrieval_mode_description": status_info.get("retrieval_mode_description", ""),
         "description": status_info["description"],
         "valid_modes": status_info["valid_modes"],
         "turath": {
@@ -111,6 +123,18 @@ async def set_reranker_status(req: SetRerankerRequest):
         raise HTTPException(status_code=500, detail=f"Failed to toggle reranker: {e}")
 
 
+@router.post("/retrieval-mode")
+async def set_retrieval_mode(req: SetRetrievalModeRequest):
+    """Switches the global retrieval path between legacy 'parent' and 'child_windows'."""
+    try:
+        return engine_manager.set_retrieval_mode(req.mode)
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+    except Exception as e:
+        logger.error(f"[AdminEngine] Error changing retrieval mode: {e}")
+        raise HTTPException(status_code=500, detail=f"Failed to change retrieval mode: {e}")
+
+
 @router.post("/test")
 async def test_single_engine(req: TestQueryRequest):
     """Executes a query against a specific engine and returns the response with timing and details."""
@@ -127,7 +151,8 @@ async def test_single_engine(req: TestQueryRequest):
             domain=req.domain or "فقه",
             session_id=None,
             response_mode=req.response_mode or "student",
-            preferred_engine=target_engine
+            preferred_engine=target_engine,
+            retrieval_mode=req.retrieval_mode,
         )
         latency_ms = round((time.time() - t0) * 1000, 1)
 
@@ -140,6 +165,7 @@ async def test_single_engine(req: TestQueryRequest):
             "answer": response_data.get("answer", ""),
             "citations": response_data.get("citations", {}),
             "engine_used": response_data.get("engine_used", target_engine),
+            "retrieval_mode_used": response_data.get("retrieval_mode_used"),
             "context": response_data.get("context", [])
         }
     except Exception as e:
@@ -174,7 +200,8 @@ async def compare_both_engines(req: CompareQueryRequest):
                 domain=domain,
                 session_id=None,
                 response_mode=response_mode,
-                preferred_engine="turath"
+                preferred_engine="turath",
+                retrieval_mode=req.retrieval_mode,
             )
             return {
                 "status": "success",
@@ -183,6 +210,7 @@ async def compare_both_engines(req: CompareQueryRequest):
                 "answer": res.get("answer", ""),
                 "citations": res.get("citations", {}),
                 "engine_used": res.get("engine_used", "turath"),
+                "retrieval_mode_used": res.get("retrieval_mode_used"),
                 "context": res.get("context", [])
             }
         except Exception as e:
@@ -201,7 +229,8 @@ async def compare_both_engines(req: CompareQueryRequest):
                 domain=domain,
                 session_id=None,
                 response_mode=response_mode,
-                preferred_engine="mongo"
+                preferred_engine="mongo",
+                retrieval_mode="parent",
             )
             return {
                 "status": "success",
@@ -210,6 +239,7 @@ async def compare_both_engines(req: CompareQueryRequest):
                 "answer": res.get("answer", ""),
                 "citations": res.get("citations", {}),
                 "engine_used": res.get("engine_used", "mongo"),
+                "retrieval_mode_used": res.get("retrieval_mode_used", "parent"),
                 "context": res.get("context", [])
             }
         except Exception as e:

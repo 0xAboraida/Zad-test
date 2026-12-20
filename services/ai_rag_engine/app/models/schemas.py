@@ -21,6 +21,18 @@ class ChatRequest(BaseModel):
         default=None,
         description="Optional engine override: 'auto', 'turath', or 'mongo'. Defaults to global runtime mode."
     )
+    retrieval_mode: Optional[str] = Field(
+        default=None,
+        description="Optional retrieval override: 'parent' (legacy) or 'child_windows'. Defaults to global runtime mode."
+    )
+    book_id: Optional[int] = Field(
+        default=None,
+        description="Optional Turath book id filter (used by reading-assistant book scope)."
+    )
+    source_scope: Optional[str] = Field(
+        default=None,
+        description="Optional retrieval source scope: 'salafi_dawah' selects the Salafi Da'wah collection (requires ENABLE_SALAFI_DAWAH)."
+    )
     user_api_keys: Optional[List[str]] = Field(
         default=None,
         exclude=True,
@@ -55,7 +67,11 @@ class HierarchyInfo(BaseModel):
 
 
 class CitationDict(BaseModel):
-    """Final citation structure."""
+    """Final citation structure.
+
+    v2 additive fields (all optional, backward compatible):
+    book_id, start_page, end_page, snippet, chunk_id, parent_id, engine, source_type.
+    """
     book_title: Optional[str] = None
     madhhab: Optional[str] = None
     author: Optional[str] = None
@@ -65,6 +81,19 @@ class CitationDict(BaseModel):
     page_id: Optional[int] = None
     hierarchy: Optional[str] = None
     source_url: Optional[str] = None
+    # --- v2 additive fields ---
+    book_id: Optional[int] = None
+    start_page: Optional[int] = None
+    end_page: Optional[int] = None
+    snippet: Optional[str] = None
+    chunk_id: Optional[str] = None
+    parent_id: Optional[str] = None
+    engine: Optional[str] = None
+    source_type: Optional[str] = None
+    source: Optional[str] = None
+    date: Optional[str] = None
+    tags: Optional[List[str]] = None
+    citation_pages: Optional[List[int]] = None
 
 
 class ChatResponse(BaseModel):
@@ -74,3 +103,4 @@ class ChatResponse(BaseModel):
     citations: Optional[Dict[str, CitationDict]] = Field(default=None)
     context: Optional[List[dict]] = Field(default=None)
     engine_used: Optional[str] = Field(default=None, description="The RAG engine that answered the query ('turath', 'mongo', or 'mongo (fallback)')")
+    retrieval_mode_used: Optional[str] = Field(default=None, description="Retrieval path actually used: 'parent' or 'child_windows'")

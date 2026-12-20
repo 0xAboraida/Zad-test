@@ -28,12 +28,6 @@ from services.ai_rag_engine.app.infrastructure.qdrant_db.qdrant_router import qd
 from services.ai_rag_engine.app.pipeline.retrieval.dense_retriever import DenseRetriever
 from services.ai_rag_engine.app.pipeline.retrieval.sparse_retriever import SparseRetriever
 from services.ai_rag_engine.app.pipeline.retrieval.hybrid_search import HybridRetriever
-from services.ai_rag_engine.app.config.settings import settings
-from services.ai_rag_engine.app.models.embedding_models.factory import get_embedding_model, ModelType
-from services.ai_rag_engine.app.infrastructure.qdrant_db.qdrant_router import qdrant_router
-from services.ai_rag_engine.app.pipeline.retrieval.dense_retriever import DenseRetriever
-from services.ai_rag_engine.app.pipeline.retrieval.sparse_retriever import SparseRetriever
-from services.ai_rag_engine.app.pipeline.retrieval.hybrid_search import HybridRetriever
 from services.ai_rag_engine.app.pipeline.retrieval.parent_child import ParentChildRetriever, RetrievedParent
 
 logger = logging.getLogger(__name__)

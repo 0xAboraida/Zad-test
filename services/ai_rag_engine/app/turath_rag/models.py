@@ -8,6 +8,7 @@ Follows SOLID principles and strict OOP data encapsulation.
 from dataclasses import dataclass, field
 from typing import List, Dict, Any, Optional
 from enum import Enum
+from .reader_links import build_zad_reader_url
 
 
 class IslamicScience(str, Enum):
@@ -52,7 +53,7 @@ class TurathBookMeta:
             "domain": self.domain,
             "madhhab": self.madhhab,
             "total_pages": self.total_pages,
-            "source_url": self.source_url or f"https://app.turath.io/book/{self.book_id}"
+            "source_url": self.source_url or build_zad_reader_url(self.book_id)
         }
 
 
@@ -100,6 +101,15 @@ class RetrievedParentLive:
     source_url: str = ""
     domain: str = ""
     madhhab: str = ""
+    matched_page: int = 1
+    snippet: str = ""
+    # Phase 7: unified external source metadata (articles/fatwas).
+    source_type: str = "book"
+    source: str = ""
+    date: str = ""
+    tags: List[str] = field(default_factory=list)
+    collection: str = ""
+    url: str = ""
 
 
 @dataclass

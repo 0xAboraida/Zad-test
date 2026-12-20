@@ -67,8 +67,9 @@ class TurathKaggleRunner:
         try:
             api = self._get_api()
             username = api.config_values.get('username', self.username)
-            # Try a lightweight call
-            res = api.dataset_list(page=1)
+            # dataset_list is public and succeeds without auth; listing own
+            # kernels (mine=True) actually exercises the credentials.
+            api.kernels_list(mine=True, page=1, page_size=1)
             return {
                 "valid": True,
                 "username": username,
@@ -80,6 +81,37 @@ class TurathKaggleRunner:
                 "username": self.username,
                 "message": f"فشل التحقق من حساب Kaggle: {str(e)}"
             }
+
+    def persist_credentials(self, username: str, token: str) -> bool:
+        """Writes Kaggle credentials to services/ai_rag_engine/.env so they survive restarts."""
+        env_path = Path(__file__).resolve().parents[3] / ".env"
+        try:
+            lines: List[str] = []
+            if env_path.exists():
+                lines = env_path.read_text(encoding="utf-8").splitlines()
+            new_values = {
+                "KAGGLE_USERNAME": username,
+                "KAGGLE_API_TOKEN": token,
+                "KAGGLE_KEY": token,
+            }
+            seen = set()
+            updated: List[str] = []
+            for line in lines:
+                m = re.match(r"^\s*([A-Za-z0-9_]+)\s*=", line)
+                if m and m.group(1) in new_values:
+                    key = m.group(1)
+                    updated.append(f"{key}={new_values[key]}")
+                    seen.add(key)
+                else:
+                    updated.append(line)
+            for key, value in new_values.items():
+                if key not in seen:
+                    updated.append(f"{key}={value}")
+            env_path.write_text("\n".join(updated) + "\n", encoding="utf-8")
+            return True
+        except Exception as e:
+            logger.warning(f"Could not persist Kaggle credentials to .env: {e}")
+            return False
 
     def _load_active_jobs(self) -> Dict[str, Any]:
         """Loads stored Kaggle jobs from local cache file."""

@@ -48,5 +48,71 @@
       "pages_count": 1,
       "ingested_at": "مكتمل في Qdrant Cloud"
     }
+  ],
+  "cluster_1:c1_zad_fiqh": [
+    {
+      "book_id": 10908,
+      "title": "العدة شرح العمدة",
+      "author": "بهاء الدين عبد الرحمن بن إبراهيم المقدسي (ت ٦٢٤ هـ)",
+      "chunks_count": 853,
+      "pages_count": 1,
+      "ingested_at": "مكتمل في Qdrant Cloud"
+    },
+    {
+      "book_id": 1679,
+      "title": "الروض المربع شرح زاد المستقنع - ط المؤيد والرسالة",
+      "author": "منصور بن يونس البهوتى",
+      "chunks_count": 642,
+      "pages_count": 1,
+      "ingested_at": "مكتمل في Qdrant Cloud"
+    },
+    {
+      "book_id": 10649,
+      "title": "الشرح الممتع على زاد المستقنع",
+      "author": "محمد بن صالح العثيمين",
+      "chunks_count": 5826,
+      "pages_count": 1,
+      "ingested_at": "مكتمل في Qdrant Cloud"
+    },
+    {
+      "book_id": 12052,
+      "title": "الفروع وتصحيح الفروع",
+      "author": "شمس الدين محمد بن مفلح المقدسي (ت ٧٦٣ هـ)",
+      "chunks_count": 4240,
+      "pages_count": 1,
+      "ingested_at": "مكتمل في Qdrant Cloud"
+    },
+    {
+      "book_id": 803,
+      "title": "شرح دليل الطالب - عبد الله المقدسي",
+      "author": "عبد الله بن أحمد بن يحيى المقدسي (ت ١٠٩١ هـ)",
+      "chunks_count": 1395,
+      "pages_count": 1,
+      "ingested_at": "مكتمل في Qdrant Cloud"
+    },
+    {
+      "book_id": 11196,
+      "title": "دليل الطالب لنيل المطالب",
+      "author": "مرعي بن يوسف بن أبى بكر بن أحمد الكرمى المقدسي الحنبلى (ت ١٠٣٣هـ)",
+      "chunks_count": 245,
+      "pages_count": 1,
+      "ingested_at": "مكتمل في Qdrant Cloud"
+    },
+    {
+      "book_id": 141,
+      "title": "مدارج تفقه الحنبلي",
+      "author": "أحمد بن ناصر القعيمي",
+      "chunks_count": 254,
+      "pages_count": 1,
+      "ingested_at": "مكتمل في Qdrant Cloud"
+    },
+    {
+      "book_id": 11315,
+      "title": "عمدة الفقه",
+      "author": "أبو محمد موفق الدين عبد الله بن أحمد بن محمد بن قدامة الجماعيلي المقدسي ثم الدمشقي الحنبلي، الشهير بابن قدامة المقدسي (ت ٦٢٠هـ)",
+      "chunks_count": 211,
+      "pages_count": 283,
+      "ingested_at": "مكتمل في Qdrant Cloud"
+    }
   ]
 }

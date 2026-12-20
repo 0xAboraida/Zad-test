@@ -18,6 +18,7 @@ Why an LLM Service?
 import re
 import json
 import logging
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from typing import AsyncGenerator, List, Any, Optional
 
 from services.ai_rag_engine.app.models.LLM import get_llm_model, ModelType
@@ -30,9 +31,10 @@ from services.ai_rag_engine.app.pipeline.retrieval.parent_child import Retrieved
 from langchain_core.messages import HumanMessage, SystemMessage, AIMessage
 from services.ai_rag_engine.app.config.key_manager import (
     UserApiKeyError,
-    call_with_aq_vertex_fallback,
+    call_gemini_with_fallbacks,
     classify_user_key_exception,
     gemini_key_manager,
+    get_gemini_candidate_models,
     is_model_not_found_error,
     is_transient_gemini_error,
     is_using_user_keys,
@@ -44,8 +46,23 @@ from services.ai_rag_engine.app.config.key_manager import (
 
 logger = logging.getLogger(__name__)
 
-# Regex to match in-text citation markers like [1], [2], [12], etc.
-_CITATION_PATTERN = re.compile(r"\[(\d+)\]")
+# Matches ordinary citations [1] and page-qualified citations [1:17].
+_CITATION_PATTERN = re.compile(r"\[(\d+)(?::(\d+))?\]")
+
+
+def _citation_for_page(citation: dict, page: int) -> dict:
+    """Return a citation payload pinned to one verified book page."""
+    result = citation.copy()
+    result.update({"page_id": page, "start_page": page, "end_page": page})
+    source_url = result.get("source_url")
+    if source_url:
+        parsed = urlsplit(source_url)
+        query = [(key, value) for key, value in parse_qsl(parsed.query) if key != "page"]
+        query.append(("page", str(page)))
+        result["source_url"] = urlunsplit(
+            (parsed.scheme, parsed.netloc, parsed.path, urlencode(query), parsed.fragment)
+        )
+    return result
 
 
 class LLMService:
@@ -84,40 +101,35 @@ class LLMService:
 
             last_e = None
             transient_failures = 0
+            candidate_models = get_gemini_candidate_models()
             for attempt, key in enumerate(all_keys):
                 force_modes: list[Optional[bool]] = [None]
                 if key.startswith("AQ.") and supports_vertexai_mode() and not is_vertex_express_key(key):
                     force_modes.append(True)
 
                 key_failed = False
-                for mode_idx, force_vertex in enumerate(force_modes):
-                    emitted_any = False
-                    collected: list[str] = []
-                    current_llm_model = get_llm_model(
-                        ModelType.GEMINI,
-                        api_key=key,
-                        force_vertex=force_vertex,
-                    )
-                    try:
-                        async for raw_chunk in current_llm_model.astream(messages):
-                            delta = self._normalize_chunk_text(raw_chunk)
-                            if delta:
-                                emitted_any = True
-                                collected.append(delta)
-                                yield {"event": "token", "delta": delta}
-                        if force_vertex is True:
-                            mark_vertex_express_key(key, True)
-                        logger.info(f"[LLMService] Response streamed by Gemini (Key #{attempt+1})")
-                        yield {
-                            "event": "_done",
-                            "text": "".join(collected),
-                            "model": current_llm_model,
-                        }
-                        return
-                    except Exception as e:
-                        if emitted_any:
-                            logger.warning(
-                                f"[LLMService] Gemini stream interrupted mid-response on Key #{attempt+1}: {redact_api_keys(str(e)[:180])}"
+                for model_idx, model_name in enumerate(candidate_models):
+                    model_failed = False
+                    for mode_idx, force_vertex in enumerate(force_modes):
+                        emitted_any = False
+                        collected: list[str] = []
+                        current_llm_model = get_llm_model(
+                            ModelType.GEMINI,
+                            api_key=key,
+                            force_vertex=force_vertex,
+                            model_name=model_name,
+                        )
+                        try:
+                            async for raw_chunk in current_llm_model.astream(messages):
+                                delta = self._normalize_chunk_text(raw_chunk)
+                                if delta:
+                                    emitted_any = True
+                                    collected.append(delta)
+                                    yield {"event": "token", "delta": delta}
+                            if force_vertex is True:
+                                mark_vertex_express_key(key, True)
+                            logger.info(
+                                f"[LLMService] Response streamed by Gemini ({model_name}, Key #{attempt+1})"
                             )
                             yield {
                                 "event": "_done",
@@ -125,12 +137,37 @@ class LLMService:
                                 "model": current_llm_model,
                             }
                             return
+                        except Exception as e:
+                            if emitted_any:
+                                logger.warning(
+                                    f"[LLMService] Gemini stream interrupted mid-response on Key #{attempt+1}: {redact_api_keys(str(e)[:180])}"
+                                )
+                                yield {
+                                    "event": "_done",
+                                    "text": "".join(collected),
+                                    "model": current_llm_model,
+                                }
+                                return
 
-                        status_code, _ = classify_user_key_exception(e)
-                        if mode_idx == 0:
-                            last_e = e
-                        # Only probe Vertex Express fallback on auth/routing rejection (401), preserving primary error
-                        if mode_idx == 0 and status_code == 401 and len(force_modes) > 1:
+                            status_code, _ = classify_user_key_exception(e)
+                            if mode_idx == 0:
+                                last_e = e
+                            # Only probe Vertex Express fallback on auth/routing rejection (401), preserving primary error
+                            if mode_idx == 0 and status_code == 401 and len(force_modes) > 1:
+                                continue
+                            model_failed = True
+                            break
+
+                    if model_failed and last_e is not None:
+                        has_next_model = model_idx + 1 < len(candidate_models)
+                        if has_next_model and (
+                            is_transient_gemini_error(last_e)
+                            or is_model_not_found_error(last_e)
+                        ):
+                            logger.warning(
+                                f"[LLMService] Gemini model '{model_name}' failed on Key #{attempt+1} "
+                                f"({redact_api_keys(str(last_e)[:140])}); trying '{candidate_models[model_idx + 1]}'."
+                            )
                             continue
                         key_failed = True
                         break
@@ -206,11 +243,12 @@ class LLMService:
                         current_llm_model = client
                         return await self._collect_stream_text(client, messages)
 
-                    generated_text = await call_with_aq_vertex_fallback(
-                        lambda bk, k=key: get_llm_model(
+                    generated_text = await call_gemini_with_fallbacks(
+                        lambda bk, model_name, k=key: get_llm_model(
                             ModelType.GEMINI,
                             api_key=k,
                             force_vertex=bool(bk["vertexai"]) if "vertexai" in bk else None,
+                            model_name=model_name,
                         ),
                         _run_generation,
                         key,
@@ -266,23 +304,6 @@ class LLMService:
         # Arabic text usually consumes more tokens (around 2 to 3 tokens per word)
         return max(len(text) // 4, int(len(text.split()) * 2.5))
 
-    def _prepare_generation_context(
-        self,
-        query: str,
-        domain: str,
-        parents: List[RetrievedParent],
-        chat_history: Optional[str] = None,
-    ) -> tuple[dict, Any, list, int, str, str]:
-        all_citations, context_payload = prepare_citations_payloads(parents)
-        system_prompt = build_prompt(query, domain, parents, response_mode="student")
-        return self._prepare_generation_context_with_mode(
-            query=query,
-            domain=domain,
-            parents=parents,
-            chat_history=chat_history,
-            response_mode="student",
-        )
-
     def _prepare_generation_context_with_mode(
         self,
         query: str,
@@ -326,8 +347,8 @@ class LLMService:
         domain: str,
         response_mode: str,
     ) -> dict:
-        used_ids_set = {int(m) for m in _CITATION_PATTERN.findall(full_generated_text)}
-        used_ids = sorted(list(used_ids_set))
+        citation_matches = list(_CITATION_PATTERN.finditer(full_generated_text))
+        cited_source_ids = sorted({int(match.group(1)) for match in citation_matches})
         available_ids = [int(k.split("_")[1]) for k in all_citations.keys()]
         output_tokens = self._estimate_tokens(full_generated_text)
 
@@ -347,29 +368,53 @@ class LLMService:
                 input_tokens = exact_input
 
         logger.info(
-            f"      [LLMService] Generation complete | cited_ids={used_ids} available_ids={sorted(available_ids)} | actual_input_tokens={input_tokens} actual_output_tokens={output_tokens}"
+            f"      [LLMService] Generation complete | cited_ids={cited_source_ids} available_ids={sorted(available_ids)} | actual_input_tokens={input_tokens} actual_output_tokens={output_tokens}"
         )
 
         used_citations = {}
-        if used_ids:
-            id_mapping = {
-                old_id: new_id for new_id, old_id in enumerate(used_ids, start=1)
-            }
-
-            def replace_citation(match):
+        if citation_matches:
+            ref_mapping = {}
+            replacement_by_span = {}
+            for match in citation_matches:
                 old_id = int(match.group(1))
-                if old_id in id_mapping:
-                    return f"[{id_mapping[old_id]}]"
-                return match.group(0)
-
-            full_generated_text = _CITATION_PATTERN.sub(
-                replace_citation, full_generated_text
-            )
-
-            for old_id in used_ids:
                 old_key = f"cit_{old_id}"
-                if old_key in all_citations:
-                    used_citations[f"cit_{id_mapping[old_id]}"] = all_citations[old_key].copy()
+                if old_key not in all_citations:
+                    continue
+                requested_page = int(match.group(2)) if match.group(2) else None
+                citation = all_citations[old_key]
+                if requested_page is not None:
+                    allowed_pages = citation.get("citation_pages") or []
+                    if requested_page not in allowed_pages:
+                        logger.warning(
+                            "[LLMService] Rejected citation to unavailable page %s for source %s",
+                            requested_page,
+                            old_id,
+                        )
+                        replacement_by_span[match.span()] = ""
+                        continue
+                ref = (old_id, requested_page)
+                if ref not in ref_mapping:
+                    new_id = len(ref_mapping) + 1
+                    ref_mapping[ref] = new_id
+                    page_citation = (
+                        _citation_for_page(citation, requested_page)
+                        if requested_page is not None
+                        else citation.copy()
+                    )
+                    used_citations[f"cit_{new_id}"] = page_citation
+                replacement_by_span[match.span()] = f"[{ref_mapping[ref]}]"
+
+            for match in reversed(citation_matches):
+                replacement = replacement_by_span.get(match.span())
+                if replacement is not None:
+                    full_generated_text = (
+                        full_generated_text[:match.start()]
+                        + replacement
+                        + full_generated_text[match.end():]
+                    )
+            full_generated_text = re.sub(
+                r"[ \t]+([،؛,.!?؟])", r"\1", full_generated_text
+            )
         elif all_citations:
             logger.warning(
                 "[LLMService] No citation markers found in generated text. Falling back to sending all citations."

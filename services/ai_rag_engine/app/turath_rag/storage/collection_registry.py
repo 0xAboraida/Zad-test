@@ -74,6 +74,50 @@ class TurathCollectionRegistry:
 
     _meta_store: Dict[str, Dict[str, Any]] = {}
 
+    # Phase 7: aliases accepted for the Salafi Da'wah retrieval scope.
+    SALAFI_DAWAH_SCOPE_ALIASES = ("salafi_dawah", "salafi", "دعوي", "الدعوة السلفية")
+
+    @classmethod
+    def get_salafi_dawah_collection(cls) -> str:
+        """Returns the configured Salafi Da'wah collection name (flag-gated at query time)."""
+        try:
+            from services.ai_rag_engine.app.config.settings import settings
+
+            configured = str(getattr(settings, "SALAFI_DAWAH_COLLECTION", "") or "").strip()
+        except Exception:
+            configured = ""
+        return configured or os.getenv("SALAFI_DAWAH_COLLECTION", "").strip() or "zad_salafi_dawah"
+
+    @classmethod
+    def is_salafi_dawah_enabled(cls) -> bool:
+        try:
+            from services.ai_rag_engine.app.config.settings import settings
+
+            return bool(getattr(settings, "ENABLE_SALAFI_DAWAH", False))
+        except Exception:
+            return str(os.getenv("ENABLE_SALAFI_DAWAH", "")).strip().lower() in {
+                "1",
+                "true",
+                "yes",
+                "on",
+            }
+
+    @classmethod
+    def register_salafi_dawah_collection(cls, cluster_id: str = "cluster_1") -> str:
+        """Registers the Salafi Da'wah collection metadata (no-op if already present)."""
+        name = cls.get_salafi_dawah_collection()
+        cls._load_meta()
+        if name not in cls._meta_store:
+            cls.save_collection_meta(
+                name=name,
+                arabic_name="الدعوة السلفية",
+                cluster_id=cluster_id,
+                icon="🕌",
+                description="مقالات وكتب الدعوة السلفية الموثقة",
+            )
+        cls._cluster_assignments[name] = cluster_id
+        return name
+
     @classmethod
     def _load_meta(cls):
         if cls._meta_store:
@@ -164,7 +208,8 @@ class TurathCollectionRegistry:
         cls,
         domain: Optional[str] = None,
         madhhab: Optional[str] = None,
-        active_collections: Optional[List[str]] = None
+        active_collections: Optional[List[str]] = None,
+        source_scope: Optional[str] = None,
     ) -> List[str]:
         """
         Resolves target collections for query execution.
@@ -172,16 +217,27 @@ class TurathCollectionRegistry:
         """
         cls._load_meta()
 
+        # Phase 7: explicit Salafi Da'wah scope, only while the flag is enabled.
+        scope = (source_scope or "").strip().lower()
+        if scope in cls.SALAFI_DAWAH_SCOPE_ALIASES:
+            if cls.is_salafi_dawah_enabled():
+                return [cls.get_salafi_dawah_collection()]
+            logger.warning(
+                "[Registry] source_scope='salafi_dawah' ignored because ENABLE_SALAFI_DAWAH is disabled."
+            )
+
         # If user explicitly specified active collections that exist in clusters
         if active_collections:
             return active_collections
 
-        # Check registered meta store collections
-        available = list(cls._meta_store.keys())
+        # Check registered meta store collections (exclude the opt-in Salafi collection
+        # so it is only queried when explicitly selected via source_scope).
+        salafi_collection = cls.get_salafi_dawah_collection()
+        available = [c for c in cls._meta_store.keys() if c != salafi_collection]
         if available:
             if madhhab:
                 m = madhhab.strip().lower()
-                matched = [c for c in available if "hanbali" in c.lower() or "حنبلي" in cls._meta_store[c].get("arabic_name", "")]
+                matched = [c for c in available if "hanbali" in c.lower() or "حنبلي" in m]
                 if matched:
                     return matched
             return available

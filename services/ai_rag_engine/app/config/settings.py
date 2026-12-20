@@ -109,7 +109,11 @@ class Settings(BaseSettings):
 
     # ── GOOGLE ──────────────────────────────────────────────────────────────────
     GOOGLE_API_KEYS: str = os.getenv("GOOGLE_API_KEYS", "")
-    LLM_MODEL_NAME: str = os.getenv("LLM_MODEL_NAME", "gemini-3.5-flash")
+    LLM_MODEL_NAME: str = os.getenv("LLM_MODEL_NAME", "gemini-3.5-flash-lite")
+    GEMINI_FALLBACK_MODELS: str = os.getenv(
+        "GEMINI_FALLBACK_MODELS",
+        "gemini-flash-lite-latest,gemini-3.1-flash-lite",
+    )
     LLM_TEMPERATURE: float = float(os.getenv("LLM_TEMPERATURE", "0.2"))
 
     # ── Mistral Official API ──────────────────────────────────────────────────
@@ -141,6 +145,30 @@ class Settings(BaseSettings):
 
     # RRF smoothing constant (original paper recommends 60)
     RAG_RRF_K: int = Field(60)
+
+    # Retrieval mode: "parent" (legacy chapter expansion) | "child_windows" (new)
+    RAG_RETRIEVAL_MODE: str = Field("child_windows")
+
+    # Child-window retrieval tuning (Phase 2)
+    CHILD_WINDOW_TOP_N: int = Field(6)
+    CHILD_WINDOW_CANDIDATES: int = Field(24)
+    CHILD_WINDOW_NEIGHBORS: int = Field(1)
+    CHILD_WINDOW_SCORE_RATIO: float = Field(0.7)
+
+    # Phase 6: external fatwa tools (IslamWeb, IslamQA, Ibn Baz, Ibn Uthaymeen).
+    # Disabled by default; enable explicitly with ENABLE_FATWA_MCP=true.
+    ENABLE_FATWA_MCP: bool = Field(False)
+    FATWA_MCP_MAX_RESULTS: int = Field(3)
+    FATWA_MCP_TIMEOUT_SECONDS: float = Field(4.0)
+    FATWA_MCP_CACHE_TTL: int = Field(1800)
+    FATWA_MCP_MAX_RETRIES: int = Field(1)
+
+    # Phase 7: Salafi Da'wah articles/books collection (behind flag).
+    ENABLE_SALAFI_DAWAH: bool = Field(False)
+    SALAFI_DAWAH_COLLECTION: str = Field("zad_salafi_dawah")
+    SALAFI_DAWAH_MAX_RESULTS: int = Field(6)
+    SALAFI_DAWAH_CHUNK_WORDS: int = Field(300)
+    SALAFI_DAWAH_OVERLAP_WORDS: int = Field(50)
     
     # Enable Fuzzy Matching for Book Titles extracted by the LLM
     ENABLE_FUZZY_BOOK_MATCH: bool = Field(True)

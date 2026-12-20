@@ -3,7 +3,7 @@ turath_inspector.py
 -------------------
 Inspection and Human-in-the-Loop Preview Service for Turath Books.
 Provides deep structural introspection, TOC tree parsing, precise heading-based
-section slicing, and 400-word child chunk preview with side-by-side comparison
+section slicing, and 300-word child chunk preview with side-by-side comparison
 to the original chapter text and direct links to App.Turath.io reader.
 """
 
@@ -91,7 +91,7 @@ class TurathBookInspector:
         max_chunks: int = 120
     ) -> Dict[str, Any]:
         """
-        Generates child chunks (400 words, 50 overlap) with precise section slicing,
+        Generates child chunks (300 words, 50 overlap) with precise section slicing,
         returning each chunk paired with the original sliced chapter text,
         its character offset in the original, and direct links to App.Turath.io reader.
         """
@@ -104,7 +104,7 @@ class TurathBookInspector:
         all_chunks: List[Dict[str, Any]] = []
         chapters_summary: List[Dict[str, Any]] = []
 
-        CHILD_WORD_SIZE = 400
+        CHILD_WORD_SIZE = 300
         OVERLAP_SIZE = 50
 
         for idx, node in enumerate(boundaries):
@@ -231,14 +231,14 @@ class TurathBookInspector:
     def _chunk_preserving_paragraphs(
         cls,
         text: str,
-        max_words: int = 400,
+        max_words: int = 300,
         overlap_words: int = 50,
         fallback_title: str = ""
     ) -> List[str]:
         """
         Slices text into Child Chunks following the exact RAG ParentChildChunker methodology:
-        - Target: 400 words per chunk with exactly 50 words sliding overlap.
-        - Margin Exception: If total words <= 400 * 1.2 (480 words), keeps as 1 single chunk without fragmentation.
+        - Target: 300 words per chunk with exactly 50 words sliding overlap.
+        - Margin Exception: If total words <= max_words * 1.2, keeps as one chunk without fragmentation.
         - Paragraph Preservation: Slices character spans directly from the original text,
           preserving all newlines, indents, and paragraph structures.
         """
@@ -251,14 +251,33 @@ class TurathBookInspector:
         if total_words == 0:
             return []
 
-        margin = int(max_words * 1.2)  # 480 words: generous margin for chapters close to 400 words
+        margin = int(max_words * 1.2)  # Allow a small final chunk tail to be absorbed.
 
-        # If chapter is close to 400 words (up to 480 words), keep as a single chunk
+        # Keep near-target short sections as one chunk (up to 360 words at the default target).
         if total_words <= margin:
             return [text.strip()]
 
         chunks: List[str] = []
         start_w = 0
+
+        # A child chunk can start in the middle of a page (overlap or word-window
+        # boundary), after that page's ``[ص: N]`` marker was emitted. Prefix the
+        # active page marker so every chunk carries its real start page; pages
+        # whose markers fall inside the slice are already kept as-is.
+        marker_re = re.compile(r'\[ص:\s*([0-9٠-٩]+)\s*\]')
+        markers = list(marker_re.finditer(text))
+
+        def _active_page_before(pos: int):
+            active = None
+            for m in markers:
+                if m.start() < pos:
+                    active = m.group(1)
+                else:
+                    break
+            return active
+
+        def _starts_with_marker(pos: int) -> bool:
+            return any(m.start() == pos for m in markers)
 
         while start_w < total_words:
             remaining_words = total_words - start_w
@@ -273,6 +292,10 @@ class TurathBookInspector:
             char_end = matches[end_w - 1].end()
             chunk_str = text[char_start:char_end].strip()
             if chunk_str:
+                if not _starts_with_marker(char_start):
+                    active_page = _active_page_before(char_start)
+                    if active_page:
+                        chunk_str = f"[ص: {active_page}]\n{chunk_str}"
                 chunks.append(chunk_str)
 
             if end_w >= total_words:

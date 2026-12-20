@@ -33,7 +33,24 @@ def build_context_string(parents: List[RetrievedParent]) -> str:
         book_title = str(metadata.get("book_title") or "غير معروف")
         author = str(metadata.get("author") or "غير معروف")
         part = str(metadata.get("part") or "")
-        page_id = str(metadata.get("page_id") or "")
+        page_id = str(
+            metadata.get("page_id")
+            or metadata.get("start_page")
+            or metadata.get("page")
+            or ""
+        )
+        start_page = metadata.get("start_page")
+        end_page = metadata.get("end_page")
+        page_range = ""
+        if start_page and end_page and str(end_page) != str(start_page):
+            page_range = f" (من {start_page} إلى {end_page})"
+        citation_pages = metadata.get("citation_pages") or []
+        citation_page_line = ""
+        if citation_pages:
+            page_values = ", ".join(str(page) for page in citation_pages)
+            citation_page_line = (
+                f"صفحات الدليل المتاحة للاستشهاد بهذا المصدر: {page_values}\n"
+            )
         domain_name = str(metadata.get("domain") or "")
         madhhab = str(metadata.get("madhhab") or "")
 
@@ -45,14 +62,40 @@ def build_context_string(parents: List[RetrievedParent]) -> str:
         else:
             hierarchy_str = str(raw_hierarchy or "")
 
+        source_type = str(metadata.get("source_type") or "book").strip().lower()
+        source_block = ""
+        if source_type in ("fatwa", "article"):
+            type_label = "فتوى خارجية موثقة" if source_type == "fatwa" else "مقال دعوي موثق"
+            source_name = (
+                metadata.get("source_label")
+                or metadata.get("source")
+                or metadata.get("author")
+                or ""
+            )
+            source_date = metadata.get("date") or ""
+            source_url = metadata.get("source_url") or metadata.get("url") or ""
+            tags = metadata.get("tags") or []
+            source_block = f"نوع المصدر: {type_label}"
+            if source_name:
+                source_block += f" | الجهة/الموقع: {source_name}"
+            if source_date:
+                source_block += f" | التاريخ: {source_date}"
+            if tags:
+                source_block += f" | الوسوم: {', '.join(str(t) for t in tags if t)}"
+            source_block += "\n"
+            if source_url:
+                source_block += f"الرابط: {source_url}\n"
+
         context_parts.append(
             f"--- المصدر {i} ---\n"
             f"القسم: {domain_name} | المذهب: {madhhab}"
             + (f" | التوثيق/الباب: {hierarchy_str}" if hierarchy_str else "")
             + "\n"
-            f"الكتاب: {book_title} | المؤلف: {author}\n"
-            f"الجزء: {part} | الصفحة: {page_id}\n"
-            f"النص:\n{parent.content}\n"
+            + source_block
+            + f"الكتاب: {book_title} | المؤلف: {author}\n"
+            f"الجزء: {part} | الصفحة: {page_id}{page_range}\n"
+            + citation_page_line
+            + f"النص:\n{parent.content}\n"
         )
 
     return "\n".join(context_parts)
@@ -155,6 +198,15 @@ def build_prompt(
     # 3. Add response mode directive
     mode_directive = MODE_INSTRUCTIONS.get(response_mode, MODE_INSTRUCTIONS["student"])
     full_prompt_template = system_prompt_template + mode_directive
+    if any((parent.metadata or {}).get("citation_pages") for parent in parents):
+        full_prompt_template += (
+            "\n\n[تعليمات توثيق الصفحات]\n"
+            "المصادر مرقمة في سياق الأدلة. عندما تستشهد بمصدر له صفحات متاحة، "
+            "اكتب رقم المصدر ورقم الصفحة التي ورد فيها الدليل بهذا الشكل [رقم_المصدر:رقم_الصفحة]، "
+            "مثل [1:17]. اختر الصفحة من قائمة «صفحات الدليل المتاحة للاستشهاد» لذلك المصدر فقط، "
+            "ولا تخمّن رقم صفحة. إذا لم يكن للمصدر صفحات متاحة، استخدم [رقم_المصدر] المعتاد. "
+            "إذا استندت فقرتان إلى صفحتين مختلفتين من المصدر نفسه، وثّق كل فقرة بصفحتها."
+        )
 
     # 4. Inject context and query into the template
     return full_prompt_template.format(context=full_context, query=query)

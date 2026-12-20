@@ -15,9 +15,12 @@ from ..storage.qdrant_client_manager import TurathQdrantManager
 from ..storage.collection_registry import TurathCollectionRegistry
 from .stateless_parent_fetcher import TurathStatelessParentFetcher
 from .result_fusion import ResultFusion
+from .collection_search import TurathCollectionSearcher
 from ..ingestion.heading_slicer import TurathHeadingAnchorSlicer
+from ..ingestion.chunk_metadata import build_snippet
 from ..models import RetrievedParentLive
 from ..config import turath_config
+from ..reader_links import build_zad_reader_url
 
 logger = logging.getLogger(__name__)
 
@@ -37,6 +40,7 @@ class TurathFanoutRetriever:
     ):
         self.cluster_managers = cluster_managers
         self.parent_fetcher = parent_fetcher or TurathStatelessParentFetcher()
+        self.searcher = TurathCollectionSearcher(cluster_managers)
 
     async def _search_single_collection(
         self,
@@ -50,114 +54,42 @@ class TurathFanoutRetriever:
         domain: Optional[str] = None,
         madhhab: Optional[str] = None
     ) -> List[Dict[str, Any]]:
-        """Searches a single collection on its assigned cluster via async client."""
-        cluster_id = TurathCollectionRegistry.get_cluster_for_collection(collection_name)
-        qdrant = self.cluster_managers.get(cluster_id) or self.cluster_managers.get("cluster_1")
-        if not qdrant or not qdrant.async_client:
-            return []
+        """Delegates to the shared TurathCollectionSearcher layer."""
+        # cluster_managers can be refreshed at runtime by the orchestrator.
+        self.searcher.cluster_managers = self.cluster_managers
+        return await self.searcher.search_single_collection(
+            collection_name=collection_name,
+            dense_query=dense_query,
+            sparse_query=sparse_query,
+            top_k=top_k,
+            book_id=book_id,
+            author=author,
+            book_title=book_title,
+            domain=domain,
+            madhhab=madhhab,
+        )
 
+    @staticmethod
+    def _resolve_target_page(chunk: Dict[str, Any]) -> int:
+        """Returns the real page of the best-matching child chunk.
+
+        Child payloads embed ``[ص: N]`` markers from the heading slicer, which lets
+        us center the live parent window around the matched page instead of the
+        chapter's first page.
+        """
+        pages = TurathHeadingAnchorSlicer.extract_page_numbers(chunk.get("fallback_content", ""))
+        if pages:
+            return pages[0]
+        child_page = chunk.get("child_start_page")
+        if child_page:
+            try:
+                return int(child_page)
+            except (TypeError, ValueError):
+                pass
         try:
-            if collection_name not in self._verified_collections:
-                exists = await qdrant.async_client.collection_exists(collection_name)
-                if not exists:
-                    logger.warning(
-                        f"[TurathFanoutRetriever] Collection '{collection_name}' not found on cluster '{cluster_id}' ({str(qdrant.url)[:30]}...)."
-                    )
-                    return []
-                self._verified_collections.add(collection_name)
-
-            from qdrant_client.http import models
-
-            conditions = []
-            if book_id:
-                conditions.append(models.FieldCondition(key="book_id", match=models.MatchValue(value=book_id)))
-
-            def _build_field_condition(key: str, val: Any):
-                if not val:
-                    return None
-                if isinstance(val, (list, tuple, set)):
-                    clean_items = [str(x).strip() for x in val if x and str(x).strip()]
-                    if not clean_items:
-                        return None
-                    if len(clean_items) == 1:
-                        return models.FieldCondition(key=key, match=models.MatchValue(value=clean_items[0]))
-                    return models.FieldCondition(key=key, match=models.MatchAny(any=clean_items))
-                val_str = str(val).strip()
-                if val_str:
-                    return models.FieldCondition(key=key, match=models.MatchValue(value=val_str))
-                return None
-
-            if author:
-                cond_author = _build_field_condition("metadata.author", author)
-                if cond_author:
-                    conditions.append(cond_author)
-
-            if book_title:
-                cond_book = _build_field_condition("metadata.book_title", book_title)
-                if cond_book:
-                    conditions.append(cond_book)
-
-            if domain:
-                cond_domain = _build_field_condition("metadata.category", domain) or _build_field_condition("metadata.domain", domain)
-                if cond_domain:
-                    conditions.append(cond_domain)
-
-            if madhhab:
-                cond_madhhab = _build_field_condition("metadata.sub_category", madhhab) or _build_field_condition("metadata.madhhab", madhhab)
-                if cond_madhhab:
-                    conditions.append(cond_madhhab)
-
-            query_filter = models.Filter(must=conditions) if conditions else None
-
-            # Execute query_points for dense vector search
-            res = await qdrant.async_client.query_points(
-                collection_name=collection_name,
-                query=dense_query,
-                using="dense",
-                query_filter=query_filter,
-                limit=top_k,
-                with_payload=True
-            )
-            points = res.points if hasattr(res, "points") else (res or [])
-
-            # Filter fallback: if strict metadata filter matched 0 points, fallback to broad search
-            if not points and query_filter:
-                logger.warning(
-                    f"[TurathFanoutRetriever] Strict filters on {collection_name} returned 0 results. "
-                    "Triggering broad semantic search fallback (filters=None)."
-                )
-                fallback_res = await qdrant.async_client.query_points(
-                    collection_name=collection_name,
-                    query=dense_query,
-                    using="dense",
-                    query_filter=None,
-                    limit=top_k,
-                    with_payload=True
-                )
-                points = fallback_res.points if hasattr(fallback_res, "points") else (fallback_res or [])
-
-            results = []
-            for p in points:
-                payload = p.payload or {}
-                results.append({
-                    "chunk_id": payload.get("chunk_id", str(p.id)),
-                    "score": p.score,
-                    "parent_id": payload.get("parent_id", ""),
-                    "book_id": payload.get("book_id", 0),
-                    "start_page": payload.get("start_page", 1),
-                    "end_page": payload.get("end_page", 1),
-                    "chapter_title": payload.get("chapter_title", ""),
-                    "next_chapter_title": payload.get("next_chapter_title", ""),
-                    "hierarchy": payload.get("hierarchy", []),
-                    "fallback_content": payload.get("content", "") or payload.get("clean_content", ""),
-                    "metadata": payload.get("metadata", {}),
-                    "collection": collection_name
-                })
-            return results
-
-        except Exception as e:
-            logger.warning(f"[TurathFanoutRetriever] Search error on collection {collection_name}: {e}")
-            return []
+            return int(chunk.get("start_page") or 1)
+        except (TypeError, ValueError):
+            return 1
 
     async def retrieve(
         self,
@@ -249,9 +181,13 @@ class TurathFanoutRetriever:
                 "hierarchy": chunk.get("hierarchy", []),
                 "start_page": chunk.get("start_page", 1),
                 "end_page": chunk.get("end_page", 1),
+                "child_start_page": chunk.get("child_start_page") or self._resolve_target_page(chunk),
+                "child_end_page": chunk.get("child_end_page") or self._resolve_target_page(chunk),
+                "matched_page": self._resolve_target_page(chunk),
+                "snippet": chunk.get("snippet", ""),
                 "content": TurathHeadingAnchorSlicer.clean_turath_html(chunk.get("fallback_content", "")),
                 "collection": chunk.get("collection", ""),
-                "source_url": f"https://app.turath.io/book/{chunk.get('book_id', 0)}?page={chunk.get('start_page', 1)}"
+                "source_url": build_zad_reader_url(chunk.get("book_id", 0), self._resolve_target_page(chunk))
             }
             for chunk in fused_chunks
         ]
@@ -271,7 +207,7 @@ class TurathFanoutRetriever:
                     "end_page": chunk.get("end_page", 1),
                     "chapter_title": chunk.get("chapter_title", ""),
                     "next_chapter_title": chunk.get("next_chapter_title", ""),
-                    "target_page": chunk.get("start_page", 1),
+                    "target_page": self._resolve_target_page(chunk),
                     "hierarchy": chunk.get("hierarchy", []),
                     "book_title": chunk.get("metadata", {}).get("book_title", ""),
                     "author": chunk.get("metadata", {}).get("author", ""),
@@ -279,9 +215,16 @@ class TurathFanoutRetriever:
                     "sub_category": chunk.get("metadata", {}).get("sub_category") or chunk.get("metadata", {}).get("madhhab", ""),
                     "domain": chunk.get("metadata", {}).get("category") or chunk.get("metadata", {}).get("domain", ""),
                     "madhhab": chunk.get("metadata", {}).get("sub_category") or chunk.get("metadata", {}).get("madhhab", ""),
-                    "chapter_url": chunk.get("metadata", {}).get("chapter_url") or f"https://app.turath.io/book/{chunk.get('book_id', 0)}?page={chunk.get('start_page', 1)}",
+                    "chapter_url": build_zad_reader_url(chunk.get("book_id", 0), chunk.get("start_page", 1)),
+                    "source_type": chunk.get("metadata", {}).get("source_type") or chunk.get("source_type") or "book",
+                    "source": chunk.get("metadata", {}).get("source") or chunk.get("source") or "",
+                    "source_url": chunk.get("metadata", {}).get("url") or chunk.get("metadata", {}).get("source_url") or chunk.get("url") or "",
+                    "date": chunk.get("metadata", {}).get("date") or chunk.get("date") or "",
+                    "tags": chunk.get("metadata", {}).get("tags") or chunk.get("tags") or [],
+                    "collection": chunk.get("collection", ""),
                     "best_score": chunk.get("rrf_score", chunk.get("score", 0.0)),
                     "fallback_content": chunk.get("fallback_content", ""),
+                    "snippet": chunk.get("snippet") or build_snippet(chunk.get("fallback_content", "")),
                     "child_ids": [chunk.get("chunk_id")]
                 }
             else:
@@ -289,6 +232,8 @@ class TurathFanoutRetriever:
                 existing["child_ids"].append(chunk.get("chunk_id"))
                 if chunk.get("rrf_score", 0.0) > existing["best_score"]:
                     existing["best_score"] = chunk.get("rrf_score")
+                    existing["target_page"] = self._resolve_target_page(chunk)
+                    existing["snippet"] = chunk.get("snippet") or build_snippet(chunk.get("fallback_content", ""))
 
         sorted_parents = sorted(parent_candidates.values(), key=lambda p: p["best_score"], reverse=True)[:parent_top_k]
         top_score = sorted_parents[0]["best_score"] if sorted_parents else 0.0
@@ -405,9 +350,13 @@ class TurathFanoutRetriever:
                 "hierarchy": chunk.get("hierarchy", []),
                 "start_page": chunk.get("start_page", 1),
                 "end_page": chunk.get("end_page", 1),
+                "child_start_page": chunk.get("child_start_page") or self._resolve_target_page(chunk),
+                "child_end_page": chunk.get("child_end_page") or self._resolve_target_page(chunk),
+                "matched_page": self._resolve_target_page(chunk),
+                "snippet": chunk.get("snippet", ""),
                 "content": TurathHeadingAnchorSlicer.clean_turath_html(chunk.get("fallback_content", "")),
                 "collection": chunk.get("collection", ""),
-                "source_url": f"https://app.turath.io/book/{chunk.get('book_id', 0)}?page={chunk.get('start_page', 1)}"
+                "source_url": build_zad_reader_url(chunk.get("book_id", 0), self._resolve_target_page(chunk))
             }
             for chunk in fused_chunks
         ]
@@ -429,7 +378,7 @@ class TurathFanoutRetriever:
                     "end_page": chunk.get("end_page", 1),
                     "chapter_title": chunk.get("chapter_title", ""),
                     "next_chapter_title": chunk.get("next_chapter_title", ""),
-                    "target_page": chunk.get("start_page", 1),
+                    "target_page": self._resolve_target_page(chunk),
                     "hierarchy": chunk.get("hierarchy", []),
                     "book_title": chunk.get("metadata", {}).get("book_title", ""),
                     "author": chunk.get("metadata", {}).get("author", ""),
@@ -437,9 +386,16 @@ class TurathFanoutRetriever:
                     "sub_category": chunk.get("metadata", {}).get("sub_category") or chunk.get("metadata", {}).get("madhhab", ""),
                     "domain": chunk.get("metadata", {}).get("category") or chunk.get("metadata", {}).get("domain", ""),
                     "madhhab": chunk.get("metadata", {}).get("sub_category") or chunk.get("metadata", {}).get("madhhab", ""),
-                    "chapter_url": chunk.get("metadata", {}).get("chapter_url") or f"https://app.turath.io/book/{chunk.get('book_id', 0)}?page={chunk.get('start_page', 1)}",
+                    "chapter_url": build_zad_reader_url(chunk.get("book_id", 0), chunk.get("start_page", 1)),
+                    "source_type": chunk.get("metadata", {}).get("source_type") or chunk.get("source_type") or "book",
+                    "source": chunk.get("metadata", {}).get("source") or chunk.get("source") or "",
+                    "source_url": chunk.get("metadata", {}).get("url") or chunk.get("metadata", {}).get("source_url") or chunk.get("url") or "",
+                    "date": chunk.get("metadata", {}).get("date") or chunk.get("date") or "",
+                    "tags": chunk.get("metadata", {}).get("tags") or chunk.get("tags") or [],
+                    "collection": chunk.get("collection", ""),
                     "best_score": chunk.get("rrf_score", chunk.get("score", 0.0)),
                     "fallback_content": chunk.get("fallback_content", ""),
+                    "snippet": chunk.get("snippet") or build_snippet(chunk.get("fallback_content", "")),
                     "child_ids": [chunk.get("chunk_id")]
                 }
             else:
@@ -447,6 +403,8 @@ class TurathFanoutRetriever:
                 existing["child_ids"].append(chunk.get("chunk_id"))
                 if chunk.get("rrf_score", 0.0) > existing["best_score"]:
                     existing["best_score"] = chunk.get("rrf_score")
+                    existing["target_page"] = self._resolve_target_page(chunk)
+                    existing["snippet"] = chunk.get("snippet") or build_snippet(chunk.get("fallback_content", ""))
 
         sorted_parents = sorted(parent_candidates.values(), key=lambda p: p["best_score"], reverse=True)[:parent_top_k]
         top_score = sorted_parents[0]["best_score"] if sorted_parents else 0.0
@@ -463,7 +421,7 @@ class TurathFanoutRetriever:
             end_p = p.get("end_page", start_p)
             c_title = p.get("chapter_title", "")
             next_c_title = p.get("next_chapter_title", "")
-            target_p = p.get("target_page")
+            target_p = p.get("target_page") or start_p
 
             live_text = await self.parent_fetcher.fetch_parent_content(
                 book_id_p,
@@ -485,10 +443,11 @@ class TurathFanoutRetriever:
                 "hierarchy": p.get("hierarchy", []),
                 "start_page": start_p,
                 "end_page": end_p,
+                "matched_page": int(target_p or start_p),
                 "content_preview": cleaned_content[:400] + ("..." if len(cleaned_content) > 400 else ""),
                 "full_content": cleaned_content,
                 "score": round(float(p.get("best_score", 0.0)), 4),
-                "source_url": f"https://app.turath.io/book/{book_id_p}?page={start_p}",
+                "source_url": build_zad_reader_url(book_id_p, target_p),
                 "child_ids": p.get("child_ids", [])
             }
             enriched_parents_list.append(parent_dict)

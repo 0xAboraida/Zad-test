@@ -63,6 +63,9 @@ class TurathHeadingAnchorSlicer:
     and isolates the true section text.
     """
 
+    PAGE_MARKER_REGEX = re.compile(r"\[ص:\s*([0-9٠-٩۰-۹]+)\s*\]")
+    _ARABIC_DIGITS_TRANSLATION = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
+
     def __init__(self, min_match_words: int = 2):
         self.min_match_words = min_match_words
 
@@ -130,6 +133,27 @@ class TurathHeadingAnchorSlicer:
             c_off += len(line) + 1
 
         return None
+
+    @classmethod
+    def extract_page_numbers(cls, text: str) -> List[int]:
+        """Extracts page numbers from ``[ص: N]`` markers embedded by the slicer.
+
+        Used to map a child chunk back to its real page(s) instead of the
+        enclosing chapter's start page.
+        """
+        if not text:
+            return []
+
+        pages: List[int] = []
+        for raw in cls.PAGE_MARKER_REGEX.findall(text):
+            normalized = raw.translate(cls._ARABIC_DIGITS_TRANSLATION)
+            try:
+                page = int(normalized)
+            except (TypeError, ValueError):
+                continue
+            if page > 0 and page not in pages:
+                pages.append(page)
+        return pages
 
     @classmethod
     def clean_turath_html(cls, text: str) -> str:

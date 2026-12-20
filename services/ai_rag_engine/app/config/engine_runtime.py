@@ -11,6 +11,7 @@ Persists the selected engine mode across server restarts via runtime_config.json
 
 import json
 import logging
+import os
 from pathlib import Path
 from typing import Dict, Any, Optional
 
@@ -21,14 +22,33 @@ CONFIG_FILE = Path(__file__).resolve().parent / "engine_runtime_config.json"
 DEFAULT_MODE = "auto"
 VALID_MODES = ["auto", "turath", "mongo"]
 
+VALID_RETRIEVAL_MODES = ["parent", "child_windows"]
+
+
+def _default_retrieval_mode() -> str:
+    # Explicit container env is the rollback-safe startup source of truth.
+    env_mode = os.getenv("RAG_RETRIEVAL_MODE")
+    if env_mode:
+        raw = env_mode
+    else:
+        raw = ""
+    try:
+        from .settings import settings
+        raw = raw or str(settings.RAG_RETRIEVAL_MODE or "parent")
+    except Exception:
+        raw = raw or "parent"
+    raw = raw.strip().lower()
+    return raw if raw in VALID_RETRIEVAL_MODES else "parent"
+
 
 class EngineRuntimeManager:
     def __init__(self):
-        self._mode, self._use_reranker = self._load_config()
+        self._mode, self._use_reranker, self._retrieval_mode = self._load_config()
 
-    def _load_config(self) -> tuple[str, bool]:
+    def _load_config(self) -> tuple[str, bool, str]:
         mode = DEFAULT_MODE
         use_reranker = False
+        retrieval_mode = _default_retrieval_mode()
         try:
             if CONFIG_FILE.exists():
                 with open(CONFIG_FILE, "r", encoding="utf-8") as f:
@@ -37,16 +57,24 @@ class EngineRuntimeManager:
                     if m in VALID_MODES:
                         mode = m
                     use_reranker = bool(data.get("use_reranker", False))
+                    # Keep admin runtime changes when no explicit container
+                    # override exists. HF Space env can always select a safe
+                    # startup mode on the next container restart.
+                    if not os.getenv("RAG_RETRIEVAL_MODE"):
+                        rm = str(data.get("retrieval_mode", retrieval_mode)).strip().lower()
+                        if rm in VALID_RETRIEVAL_MODES:
+                            retrieval_mode = rm
         except Exception as e:
             logger.warning(f"[EngineRuntime] Error loading config: {e}. Falling back to defaults.")
-        return mode, use_reranker
+        return mode, use_reranker, retrieval_mode
 
     def _save_config(self):
         try:
             with open(CONFIG_FILE, "w", encoding="utf-8") as f:
                 json.dump({
                     "engine_mode": self._mode,
-                    "use_reranker": self._use_reranker
+                    "use_reranker": self._use_reranker,
+                    "retrieval_mode": self._retrieval_mode,
                 }, f, indent=2, ensure_ascii=False)
         except Exception as e:
             logger.error(f"[EngineRuntime] Failed to persist runtime config: {e}")
@@ -56,6 +84,32 @@ class EngineRuntimeManager:
 
     def get_use_reranker(self) -> bool:
         return self._use_reranker
+
+    def get_retrieval_mode(self) -> str:
+        return self._retrieval_mode
+
+    def set_retrieval_mode(self, mode: str) -> Dict[str, Any]:
+        mode = str(mode or "").strip().lower()
+        if mode not in VALID_RETRIEVAL_MODES:
+            raise ValueError(
+                f"Invalid retrieval mode '{mode}'. Must be one of: {VALID_RETRIEVAL_MODES}"
+            )
+        self._retrieval_mode = mode
+        self._save_config()
+        logger.info(f"🔄 [EngineRuntime] Switched retrieval mode to: '{self._retrieval_mode}'")
+        return {
+            "status": "success",
+            "active_retrieval_mode": self._retrieval_mode,
+            "valid_retrieval_modes": VALID_RETRIEVAL_MODES,
+            "description": self._get_retrieval_mode_description(self._retrieval_mode),
+        }
+
+    def _get_retrieval_mode_description(self, mode: str) -> str:
+        if mode == "child_windows":
+            return "استرجاع النوافذ الفرعية (أفضل القطع + السياق المحلي) مع صفحات دقيقة للاستشهاد"
+        if mode == "parent":
+            return "استرجاع الأبواب الكاملة (السلوك الافتراضي الحالي)"
+        return ""
 
     def set_mode(self, mode: str) -> Dict[str, Any]:
         mode = mode.lower().strip()
@@ -70,6 +124,7 @@ class EngineRuntimeManager:
             "status": "success",
             "active_mode": self._mode,
             "use_reranker": self._use_reranker,
+            "retrieval_mode": self._retrieval_mode,
             "description": self._get_mode_description(self._mode)
         }
 
@@ -104,6 +159,9 @@ class EngineRuntimeManager:
         return {
             "active_mode": self._mode,
             "valid_modes": VALID_MODES,
+            "retrieval_mode": self._retrieval_mode,
+            "valid_retrieval_modes": VALID_RETRIEVAL_MODES,
+            "retrieval_mode_description": self._get_retrieval_mode_description(self._retrieval_mode),
             "description": self._get_mode_description(self._mode),
             "is_mongo_active": self._mode in ["mongo", "auto"],
             "is_turath_active": self._mode in ["turath", "auto"],

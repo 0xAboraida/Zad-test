@@ -84,7 +84,13 @@ def _bind_request_gemini_keys(
     return set_user_gemini_keys(combined)
 
 
-_DEFAULT_FALLBACK_MODELS = ("gemini-3.8-flash", "gemini-3.6-flash")
+_DEFAULT_FALLBACK_MODELS = (
+    "gemini-3.5-flash-lite",
+    "gemini-flash-lite-latest",
+    "gemini-3.1-flash-lite",
+    "gemini-3.6-flash",
+    "gemini-3.8-flash",
+)
 
 _EXCLUDED_MODEL_SUBSTRINGS = (
     "embedding",
@@ -215,7 +221,7 @@ async def _collect_fallback_models(
     for name in _DEFAULT_FALLBACK_MODELS:
         _add(name)
 
-    return ordered[:3]
+    return ordered[:4]
 
 
 async def _invoke_validation_probe(
@@ -477,6 +483,9 @@ async def chat_endpoint(
             session_id=request.session_id,
             response_mode=request.response_mode or "student",
             preferred_engine=request.preferred_engine,
+            retrieval_mode=request.retrieval_mode,
+            book_id=request.book_id,
+            source_scope=request.source_scope,
         )
 
         return response_data
@@ -518,6 +527,9 @@ async def chat_stream_endpoint(
                 session_id=request.session_id,
                 response_mode=request.response_mode or "student",
                 preferred_engine=request.preferred_engine,
+                retrieval_mode=request.retrieval_mode,
+                book_id=request.book_id,
+                source_scope=request.source_scope,
             ):
                 yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
         except UserApiKeyError as uke:
