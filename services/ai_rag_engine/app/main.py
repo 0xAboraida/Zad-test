@@ -25,6 +25,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse
 
 from services.ai_rag_engine.app.api.routes import api_router
+from services.ai_rag_engine.app.observability import JsonLogFormatter, RequestAuditMiddleware
 from services.ai_rag_engine.app.pipeline.retrieval.retrieval_service import retrieval_service
 from services.ai_rag_engine.app.pipeline.retrieval.parent_child import mongo_pool
 
@@ -69,9 +70,9 @@ class TerminalColorsFormatter(logging.Formatter):
                 
         return msg
 
-# Configure logging globally with our custom formatter
+# Configure one-line JSON logs. Request IDs are added by the ASGI middleware.
 handler = logging.StreamHandler()
-handler.setFormatter(TerminalColorsFormatter("%(message)s"))
+handler.setFormatter(JsonLogFormatter())
 logging.basicConfig(level=logging.INFO, handlers=[handler], force=True)
 
 # Silence noisy external libraries
@@ -99,6 +100,7 @@ async def lifespan(app: FastAPI):
     mongo_pool.close_all()
 
 app = FastAPI(title="Zad-AI RAG API", version="1.0.0", lifespan=lifespan)
+app.add_middleware(RequestAuditMiddleware)
 
 app.add_middleware(
     CORSMiddleware,
@@ -106,6 +108,7 @@ app.add_middleware(
     allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["X-Request-ID"],
 )
 
 # Mount all versioned routes from the central router registry

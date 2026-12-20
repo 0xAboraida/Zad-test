@@ -20,6 +20,8 @@ import json
 import logging
 import asyncio
 import re
+import time
+from collections import Counter
 from typing import List, Optional
 from fastapi import APIRouter, Header, HTTPException, UploadFile, File
 from fastapi.responses import StreamingResponse
@@ -519,6 +521,16 @@ async def chat_stream_endpoint(
 
     async def event_generator():
         key_token = None
+        stream_started = time.perf_counter()
+        event_counts: Counter[str] = Counter()
+        terminal_event = "missing"
+        logger.info(
+            "[ChatStream] stream_started domain=%s response_mode=%s engine=%s retrieval_mode=%s",
+            domain_str,
+            request.response_mode or "student",
+            request.preferred_engine or "auto",
+            request.retrieval_mode or "runtime_default",
+        )
         try:
             key_token = _bind_request_gemini_keys(x_gemini_api_keys, request.user_api_keys)
             async for event in orchestrator.generate_chat_stream(
@@ -531,8 +543,14 @@ async def chat_stream_endpoint(
                 book_id=request.book_id,
                 source_scope=request.source_scope,
             ):
+                event_name = str(event.get("event", "unknown"))
+                event_counts[event_name] += 1
+                if event_name in {"complete", "error"}:
+                    terminal_event = event_name
                 yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
         except UserApiKeyError as uke:
+            terminal_event = "error"
+            event_counts["error"] += 1
             logger.warning(
                 f"[ChatStreamEndpoint] BYOK Gemini error (HTTP {uke.status_code}): {uke.message}"
             )
@@ -543,6 +561,8 @@ async def chat_stream_endpoint(
             }
             yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
         except Exception as e:
+            terminal_event = "error"
+            event_counts["error"] += 1
             logger.error(f"Error in chat stream endpoint: {redact_api_keys(e)}", exc_info=True)
             payload = {
                 "event": "error",
@@ -552,6 +572,12 @@ async def chat_stream_endpoint(
             yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
         finally:
             reset_user_gemini_keys(key_token)
+            logger.info(
+                "[ChatStream] stream_completed terminal=%s duration_ms=%.2f event_counts=%s",
+                terminal_event,
+                (time.perf_counter() - stream_started) * 1000,
+                dict(event_counts),
+            )
 
     return StreamingResponse(
         event_generator(),
