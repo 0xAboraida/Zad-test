@@ -109,7 +109,7 @@ class Settings(BaseSettings):
 
     # ── GOOGLE ──────────────────────────────────────────────────────────────────
     GOOGLE_API_KEYS: str = os.getenv("GOOGLE_API_KEYS", "")
-    LLM_MODEL_NAME: str = os.getenv("LLM_MODEL_NAME", "gemini-3.5-flash-lite")
+    LLM_MODEL_NAME: str = os.getenv("LLM_MODEL_NAME", "gemini-flash-lite-latest")
     GEMINI_FALLBACK_MODELS: str = os.getenv(
         "GEMINI_FALLBACK_MODELS",
         "gemini-flash-lite-latest,gemini-3.1-flash-lite",

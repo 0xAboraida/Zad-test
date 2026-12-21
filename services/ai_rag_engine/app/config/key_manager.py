@@ -135,7 +135,7 @@ def get_gemini_backend_kwargs(api_key: str, force_vertex: Optional[bool] = None)
 
 def get_gemini_candidate_models(primary_model: Optional[str] = None) -> List[str]:
     """Returns ordered, deduplicated Gemini model names starting with primary_model."""
-    primary = (primary_model or settings.LLM_MODEL_NAME or "gemini-3.5-flash-lite").strip()
+    primary = (primary_model or settings.LLM_MODEL_NAME or "gemini-flash-lite-latest").strip()
     raw_fallbacks = getattr(settings, "GEMINI_FALLBACK_MODELS", "") or ""
     ordered: List[str] = []
     seen: set[str] = set()
