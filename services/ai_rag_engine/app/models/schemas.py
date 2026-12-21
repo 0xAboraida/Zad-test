@@ -94,12 +94,25 @@ class CitationDict(BaseModel):
     date: Optional[str] = None
     tags: Optional[List[str]] = None
     citation_pages: Optional[List[int]] = None
+    citation_id: Optional[str] = None
+    paragraph_index: Optional[int] = None
+    source_index: Optional[int] = None
+
+
+class CitationParagraph(BaseModel):
+    """One natural-language paragraph and the JSON citation IDs attached to it."""
+
+    index: int
+    text: str
+    citation_ids: List[str] = Field(default_factory=list)
 
 
 class ChatResponse(BaseModel):
     """Final response structure."""
 
     answer: str
+    citation_schema_version: Optional[str] = None
+    paragraphs: Optional[List[CitationParagraph]] = None
     citations: Optional[Dict[str, CitationDict]] = Field(default=None)
     context: Optional[List[dict]] = Field(default=None)
     engine_used: Optional[str] = Field(default=None, description="The RAG engine that answered the query ('turath', 'mongo', or 'mongo (fallback)')")

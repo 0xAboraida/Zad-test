@@ -15,10 +15,8 @@ Why an LLM Service?
     what the LLM generated (citation markers) back to the actual structured citations sent to the UI.
 """
 
-import re
 import json
 import logging
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from typing import AsyncGenerator, List, Any, Optional
 
 from services.ai_rag_engine.app.models.LLM import get_llm_model, ModelType
@@ -26,6 +24,10 @@ from services.ai_rag_engine.app.config.settings import settings
 from services.ai_rag_engine.app.pipeline.generation.prompt_builder import build_prompt
 from services.ai_rag_engine.app.pipeline.generation.citations import (
     prepare_citations_payloads,
+)
+from services.ai_rag_engine.app.pipeline.generation.citation_contract import (
+    PrivateCitationStreamFilter,
+    build_structured_citation_response,
 )
 from services.ai_rag_engine.app.pipeline.retrieval.parent_child import RetrievedParent
 from langchain_core.messages import HumanMessage, SystemMessage, AIMessage
@@ -45,25 +47,6 @@ from services.ai_rag_engine.app.config.key_manager import (
 )
 
 logger = logging.getLogger(__name__)
-
-# Matches ordinary citations [1] and page-qualified citations [1:17].
-_CITATION_PATTERN = re.compile(r"\[(\d+)(?::(\d+))?\]")
-
-
-def _citation_for_page(citation: dict, page: int) -> dict:
-    """Return a citation payload pinned to one verified book page."""
-    result = citation.copy()
-    result.update({"page_id": page, "start_page": page, "end_page": page})
-    source_url = result.get("source_url")
-    if source_url:
-        parsed = urlsplit(source_url)
-        query = [(key, value) for key, value in parse_qsl(parsed.query) if key != "page"]
-        query.append(("page", str(page)))
-        result["source_url"] = urlunsplit(
-            (parsed.scheme, parsed.netloc, parsed.path, urlencode(query), parsed.fragment)
-        )
-    return result
-
 
 class LLMService:
     def __init__(self):
@@ -216,6 +199,27 @@ class LLMService:
             logger.warning(f"[LLMService] Provider '{provider}' stream failed: {str(e)[:150]}")
             yield {"event": "_failed", "error": e}
 
+    async def _stream_public_provider(
+        self, provider_name: str, messages: list
+    ) -> AsyncGenerator[dict[str, Any], None]:
+        """Forward visible text while suppressing internal citation markers."""
+        marker_filter = PrivateCitationStreamFilter()
+        async for event in self._stream_with_provider(provider_name, messages):
+            if event.get("event") == "token":
+                visible = marker_filter.push(str(event.get("delta") or ""))
+                if visible:
+                    yield {**event, "delta": visible}
+                continue
+
+            trailing = marker_filter.finish()
+            if trailing:
+                yield {"event": "token", "delta": trailing}
+            yield event
+
+        trailing = marker_filter.finish()
+        if trailing:
+            yield {"event": "token", "delta": trailing}
+
     async def _try_generate_with_provider(
         self, provider_name: str, messages: list
     ) -> tuple[bool, str, Any, Optional[Exception]]:
@@ -347,8 +351,6 @@ class LLMService:
         domain: str,
         response_mode: str,
     ) -> dict:
-        citation_matches = list(_CITATION_PATTERN.finditer(full_generated_text))
-        cited_source_ids = sorted({int(match.group(1)) for match in citation_matches})
         available_ids = [int(k.split("_")[1]) for k in all_citations.keys()]
         output_tokens = self._estimate_tokens(full_generated_text)
 
@@ -368,63 +370,22 @@ class LLMService:
                 input_tokens = exact_input
 
         logger.info(
-            f"      [LLMService] Generation complete | cited_ids={cited_source_ids} available_ids={sorted(available_ids)} | actual_input_tokens={input_tokens} actual_output_tokens={output_tokens}"
+            f"      [LLMService] Generation complete | available_source_ids={sorted(available_ids)} | actual_input_tokens={input_tokens} actual_output_tokens={output_tokens}"
         )
 
-        used_citations = {}
-        if citation_matches:
-            ref_mapping = {}
-            replacement_by_span = {}
-            for match in citation_matches:
-                old_id = int(match.group(1))
-                old_key = f"cit_{old_id}"
-                if old_key not in all_citations:
-                    continue
-                requested_page = int(match.group(2)) if match.group(2) else None
-                citation = all_citations[old_key]
-                if requested_page is not None:
-                    allowed_pages = citation.get("citation_pages") or []
-                    if requested_page not in allowed_pages:
-                        logger.warning(
-                            "[LLMService] Rejected citation to unavailable page %s for source %s",
-                            requested_page,
-                            old_id,
-                        )
-                        replacement_by_span[match.span()] = ""
-                        continue
-                ref = (old_id, requested_page)
-                if ref not in ref_mapping:
-                    new_id = len(ref_mapping) + 1
-                    ref_mapping[ref] = new_id
-                    page_citation = (
-                        _citation_for_page(citation, requested_page)
-                        if requested_page is not None
-                        else citation.copy()
-                    )
-                    used_citations[f"cit_{new_id}"] = page_citation
-                replacement_by_span[match.span()] = f"[{ref_mapping[ref]}]"
-
-            for match in reversed(citation_matches):
-                replacement = replacement_by_span.get(match.span())
-                if replacement is not None:
-                    full_generated_text = (
-                        full_generated_text[:match.start()]
-                        + replacement
-                        + full_generated_text[match.end():]
-                    )
-            full_generated_text = re.sub(
-                r"[ \t]+([،؛,.!?؟])", r"\1", full_generated_text
-            )
-        elif all_citations:
-            logger.warning(
-                "[LLMService] No citation markers found in generated text. Falling back to sending all citations."
-            )
-            for idx, (key, cit_data) in enumerate(all_citations.items(), start=1):
-                used_citations[f"cit_{idx}"] = cit_data.copy()
+        structured = build_structured_citation_response(
+            full_generated_text,
+            all_citations,
+            logger=logger,
+        )
 
         response_dict: dict[str, Any] = {
-            "answer": full_generated_text,
-            "citations": used_citations,
+            "answer": structured.answer,
+            "citation_schema_version": structured.citation_schema_version,
+            "paragraphs": [
+                paragraph.model_dump() for paragraph in structured.paragraphs
+            ],
+            "citations": structured.citations,
             "domain": domain,
             "response_mode": response_mode,
         }
@@ -464,7 +425,7 @@ class LLMService:
         done_model: Any = None
         primary_failed = False
 
-        async for ev in self._stream_with_provider(primary_provider, messages):
+        async for ev in self._stream_public_provider(primary_provider, messages):
             if ev["event"] == "token":
                 yield ev
             elif ev["event"] == "_done":
@@ -483,7 +444,7 @@ class LLMService:
             fb_err: Optional[Exception] = None
             sent_notice = False
 
-            async for ev in self._stream_with_provider(fallback_provider, messages):
+            async for ev in self._stream_public_provider(fallback_provider, messages):
                 if ev["event"] == "token":
                     if not sent_notice:
                         sent_notice = True

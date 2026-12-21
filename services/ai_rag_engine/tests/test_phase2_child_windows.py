@@ -174,8 +174,9 @@ class ChildWindowAssemblyTests(unittest.TestCase):
         from services.ai_rag_engine.app.pipeline.generation.prompt_builder import build_prompt
 
         prompt = build_prompt("ما الدليل؟", "فقه", [window])
-        self.assertIn("[1:17]", prompt)
-        self.assertIn("ولا تخمّن رقم صفحة", prompt)
+        self.assertIn("[[cite:", prompt)
+        self.assertIn("[[cite:1@17,18;3@42]]", prompt[prompt.index("مثال:"):])
+        self.assertIn("لا تخمّن صفحة", prompt)
 
     def test_page_qualified_citations_are_validated_and_mapped_per_page(self):
         window = build_turath_window(
@@ -185,7 +186,7 @@ class ChildWindowAssemblyTests(unittest.TestCase):
         all_citations, context = prepare_citations_payloads([window])
 
         result = LLMService()._finalize_generation_output(
-            "الدليل الأول [1:245]. والدليل الآخر [1:246]. والخاطئ [1:999].",
+            "الدليل الأول.\n[[cite:1@245]]\n\nالدليل الآخر.\n[[cite:1@246]]\n\nالخاطئ.\n[[cite:1@999]]",
             all_citations,
             context,
             current_llm_model=None,
@@ -194,7 +195,11 @@ class ChildWindowAssemblyTests(unittest.TestCase):
             response_mode="summary",
         )
 
-        self.assertEqual(result["answer"], "الدليل الأول [1]. والدليل الآخر [2]. والخاطئ.")
+        self.assertEqual(result["answer"], "الدليل الأول.\n\nالدليل الآخر.\n\nالخاطئ.")
+        self.assertEqual(len(result["paragraphs"]), 3)
+        self.assertEqual(result["paragraphs"][0]["citation_ids"], ["cit_1"])
+        self.assertEqual(result["paragraphs"][1]["citation_ids"], ["cit_2"])
+        self.assertEqual(result["paragraphs"][2]["citation_ids"], [])
         self.assertEqual(result["citations"]["cit_1"]["page_id"], 245)
         self.assertEqual(result["citations"]["cit_2"]["page_id"], 246)
         self.assertEqual(result["citations"]["cit_2"]["start_page"], 246)
@@ -213,7 +218,7 @@ class ChildWindowAssemblyTests(unittest.TestCase):
         all_citations, context = prepare_citations_payloads([window])
 
         result = LLMService()._finalize_generation_output(
-            "الدليل من الصفحة المجاورة [1:244].",
+            "الدليل من الصفحة المجاورة.\n[[cite:1@244]]",
             all_citations,
             context,
             current_llm_model=None,
@@ -222,7 +227,7 @@ class ChildWindowAssemblyTests(unittest.TestCase):
             response_mode="summary",
         )
 
-        self.assertEqual(result["answer"], "الدليل من الصفحة المجاورة [1].")
+        self.assertEqual(result["answer"], "الدليل من الصفحة المجاورة.")
         self.assertEqual(result["citations"]["cit_1"]["page_id"], 244)
         self.assertEqual(result["citations"]["cit_1"]["start_page"], 244)
         self.assertIn("page=244", result["citations"]["cit_1"]["source_url"])
