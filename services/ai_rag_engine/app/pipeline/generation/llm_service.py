@@ -121,13 +121,20 @@ class LLMService:
                             }
                             return
                         except Exception as e:
-                            if emitted_any:
-                                logger.warning(
-                                    f"[LLMService] Gemini stream interrupted mid-response on Key #{attempt+1}: {redact_api_keys(str(e)[:180])}"
-                                )
+                            replacement_text = getattr(e, "replacement_text", None)
+                            if emitted_any or replacement_text is not None:
+                                if replacement_text is not None:
+                                    logger.warning(
+                                        f"[LLMService] Gemini stream interrupted mid-response on Key #{attempt+1}; "
+                                        "replacing partial streamed text with the complete fallback response."
+                                    )
+                                else:
+                                    logger.warning(
+                                        f"[LLMService] Gemini stream interrupted mid-response on Key #{attempt+1}: {redact_api_keys(str(e)[:180])}"
+                                    )
                                 yield {
                                     "event": "_done",
-                                    "text": "".join(collected),
+                                    "text": replacement_text if replacement_text is not None else "".join(collected),
                                     "model": current_llm_model,
                                 }
                                 return
@@ -245,6 +252,8 @@ class LLMService:
                     async def _run_generation(client):
                         nonlocal current_llm_model
                         current_llm_model = client
+                        if hasattr(client, "agenerate"):
+                            return await client.agenerate(messages)
                         return await self._collect_stream_text(client, messages)
 
                     generated_text = await call_gemini_with_fallbacks(

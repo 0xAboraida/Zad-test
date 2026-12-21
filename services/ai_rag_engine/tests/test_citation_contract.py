@@ -98,6 +98,19 @@ class StructuredCitationContractTests(unittest.TestCase):
         self.assertIn("فقرة ثانية.", visible)
         self.assertNotIn("[[cite:", visible)
 
+    def test_glued_and_unspaced_markdown_headings_are_normalized(self):
+        result = build_structured_citation_response(
+            "وهو من بلغ سب###1. شروط الصلاة\n[[cite:1@3]]\n\n####أ. تفصيل الشروط\nالنص.",
+            self.sources,
+        )
+
+        self.assertEqual(result.paragraphs[0].text, "وهو من بلغ سب")
+        self.assertEqual(result.paragraphs[0].citation_ids, [])
+        self.assertEqual(result.paragraphs[1].text, "### 1. شروط الصلاة")
+        self.assertEqual(result.paragraphs[1].citation_ids, ["cit_1"])
+        self.assertEqual(result.paragraphs[2].text, "#### أ. تفصيل الشروط\nالنص.")
+        self.assertIn("سب\n\n### 1. شروط الصلاة", result.answer)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -84,6 +84,10 @@ class StructuredCitationResponse(BaseModel):
 def _normalize_answer(text: str) -> str:
     text = _PRIVATE_CITATION_MARKER.sub("", text)
     text = re.sub(r"\[\[cite:[^\]\r\n]*\]\]?", "", text, flags=re.IGNORECASE)
+    # Split headings glued to the previous word (e.g. "سب### شروط") and
+    # ensure a space after heading hashes so Markdown renders them as headings.
+    text = re.sub(r"(?<=[^\s#])(#{1,4})(?=[ \t]*[0-9\u0600-\u06FF])", r"\n\n\1", text)
+    text = re.sub(r"^(#{1,4})(?=[0-9\u0600-\u06FF])", r"\1 ", text, flags=re.MULTILINE)
     text = re.sub(r"[ \t]+\n", "\n", text).strip()
     return re.sub(r"\n(?:[ \t]*\n){2,}", "\n\n", text)
 
