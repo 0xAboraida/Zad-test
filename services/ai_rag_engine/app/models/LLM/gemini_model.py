@@ -97,17 +97,23 @@ class GeminiLLMModel(LLMModel):
                             streamed_parts.append(text)
                             q.put(text)
                 except Exception as stream_err:
-                    # If streaming fails, recover with invoke. When some text was
-                    # already streamed, only emit the unseen suffix so two
-                    # generations are never concatenated into one garbled answer.
+                    already_streamed = "".join(streamed_parts)
+                    # Let LLMService rotate keys/models when generation fails
+                    # before any token; retrying invoke immediately wastes a
+                    # quota-limited request and delays provider fallback.
+                    if not already_streamed:
+                        raise
+
+                    # Recover partial streams, emitting only a continuation or
+                    # signaling the complete replacement to the caller.
                     logger.warning(
-                        f"[GeminiLLMModel] Streaming interrupted; falling back to invoke: {stream_err}"
+                        f"[GeminiLLMModel] Streaming interrupted after partial output; "
+                        f"recovering with invoke: {stream_err}"
                     )
                     res = self._client.invoke(messages)
                     if hasattr(res, "usage_metadata") and res.usage_metadata:
                         self.usage_metadata = res.usage_metadata
                     full_text = _extract_text(getattr(res, "content", res))
-                    already_streamed = "".join(streamed_parts)
                     if already_streamed:
                         if full_text.startswith(already_streamed):
                             remainder = full_text[len(already_streamed):]

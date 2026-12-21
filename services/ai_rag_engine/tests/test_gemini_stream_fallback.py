@@ -124,7 +124,7 @@ class GeminiStreamFallbackTests(unittest.TestCase):
             "### شروط الصلاة\nجواب مختلف تماماً",
         )
 
-    def test_stream_fallback_before_any_output_uses_full_invoke(self):
+    def test_stream_failure_before_any_output_is_propagated_without_duplicate_request(self):
         client = _FakeClient(
             chunks=[],
             error_after_chunks=0,
@@ -135,9 +135,10 @@ class GeminiStreamFallbackTests(unittest.TestCase):
         async def collect():
             return [chunk async for chunk in model.astream([])]
 
-        chunks = asyncio.run(collect())
+        with self.assertRaisesRegex(RuntimeError, "stream interrupted"):
+            asyncio.run(collect())
 
-        self.assertEqual(chunks, ["الإجابة الكاملة"])
+        self.assertEqual(client.invoke_calls, 0)
 
     def test_agenerate_uses_single_invoke_call(self):
         client = _FakeClient(
