@@ -55,8 +55,22 @@ from services.ai_rag_engine.app.models.schemas import (
 )
 from services.ai_rag_engine.app.pipeline.orchestrator import orchestrator
 from services.ai_rag_engine.app.pipeline.audio.audio_service import audio_service
+from services.ai_rag_engine.app.observability import flow
 
 logger = logging.getLogger(__name__)
+
+FLOW_TOTAL_STAGES = 8
+
+
+def _flow_response_summary(response_data: dict) -> str:
+    answer = str((response_data or {}).get("answer") or "")
+    citations = (response_data or {}).get("citations") or {}
+    paragraphs = (response_data or {}).get("paragraphs") or []
+    cited_paragraphs = sum(1 for p in paragraphs if p.get("citation_ids"))
+    return (
+        f"answer_chars={len(answer)} | paragraphs={len(paragraphs)} "
+        f"(cited={cited_paragraphs}) | citation_refs={len(citations)}"
+    )
 
 router = APIRouter()
 
@@ -458,6 +472,10 @@ async def chat_endpoint(
     x_gemini_api_keys: Optional[str] = Header(default=None, alias="X-Gemini-Api-Keys"),
 ):
     key_token = None
+    flow_started = False
+    flow_ok = False
+    flow_summary = ""
+    flow_start = time.perf_counter()
     try:
         domain_str = DOMAIN_MAPPING.get(request.domain)
         if not domain_str:
@@ -466,18 +484,30 @@ async def chat_endpoint(
 
         key_token = _bind_request_gemini_keys(x_gemini_api_keys, request.user_api_keys)
 
-        import datetime
-
-        logger.info(f"\n{'=' * 70}")
-        current_time = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         if is_using_user_keys():
             active_hints = [_mask_key_hint(k) for k in gemini_key_manager.get_all_keys()]
             key_source_log = f"BYOK ({len(active_hints)} key(s): {', '.join(active_hints) or 'none'})"
         else:
-            key_source_log = f"Platform (default, {len(gemini_key_manager.get_all_keys())} server key(s))"
+            key_source_log = f"Platform ({len(gemini_key_manager.get_all_keys())} server key(s))"
         logger.info(
-            f"🚀 [{current_time}] Received API request for /ask | Session ID: {request.session_id} | Domain: {domain_str} | KeySource: {key_source_log}"
+            "[ChatEndpoint] /ask received | session=%s | domain=%s | key_source=%s",
+            request.session_id,
+            domain_str,
+            key_source_log,
         )
+        flow.begin(
+            endpoint="POST /v1/chat/ask",
+            query=request.query,
+            session_id=request.session_id,
+            domain=domain_str,
+            mode=request.response_mode or "student",
+            engine=request.preferred_engine,
+            retrieval_mode=request.retrieval_mode,
+            book_id=request.book_id,
+            source_scope=request.source_scope,
+        )
+        flow.line(f"key source     : {key_source_log}")
+        flow_started = True
 
         response_data = await orchestrator.generate_chat_response(
             query=request.query,
@@ -489,20 +519,30 @@ async def chat_endpoint(
             book_id=request.book_id,
             source_scope=request.source_scope,
         )
-
+        flow_ok = True
+        flow_summary = _flow_response_summary(response_data)
         return response_data
 
     except UserApiKeyError as uke:
+        flow_summary = f"BYOK error HTTP {uke.status_code}"
         logger.warning(
             f"[ChatEndpoint] BYOK Gemini error (HTTP {uke.status_code}): {uke.message}"
         )
         raise HTTPException(status_code=uke.status_code, detail=uke.message)
-    except HTTPException:
+    except HTTPException as he:
+        flow_summary = f"HTTP {he.status_code}: {he.detail}"
         raise
     except Exception as e:
+        flow_summary = f"error: {type(e).__name__}: {redact_api_keys(e)}"
         logger.error(f"Error in chat endpoint: {redact_api_keys(e)}", exc_info=True)
         raise HTTPException(status_code=500, detail="Internal Server Error")
     finally:
+        if flow_started:
+            flow.end(
+                ok=flow_ok,
+                duration_s=time.perf_counter() - flow_start,
+                summary=flow_summary,
+            )
         reset_user_gemini_keys(key_token)
 
 
@@ -524,15 +564,35 @@ async def chat_stream_endpoint(
         stream_started = time.perf_counter()
         event_counts: Counter[str] = Counter()
         terminal_event = "missing"
+        complete_data: dict = {}
+        failure_summary = ""
         logger.info(
-            "[ChatStream] stream_started domain=%s response_mode=%s engine=%s retrieval_mode=%s",
+            "[ChatStream] /ask-stream received | session=%s | domain=%s | mode=%s | engine=%s | retrieval=%s",
+            request.session_id,
             domain_str,
             request.response_mode or "student",
-            request.preferred_engine or "auto",
-            request.retrieval_mode or "runtime_default",
+            request.preferred_engine or "runtime",
+            request.retrieval_mode or "runtime",
+        )
+        flow.begin(
+            endpoint="POST /v1/chat/ask-stream (SSE)",
+            query=request.query,
+            session_id=request.session_id,
+            domain=domain_str,
+            mode=request.response_mode or "student",
+            engine=request.preferred_engine,
+            retrieval_mode=request.retrieval_mode,
+            book_id=request.book_id,
+            source_scope=request.source_scope,
         )
         try:
             key_token = _bind_request_gemini_keys(x_gemini_api_keys, request.user_api_keys)
+            if is_using_user_keys():
+                active_hints = [_mask_key_hint(k) for k in gemini_key_manager.get_all_keys()]
+                key_source_log = f"BYOK ({len(active_hints)} key(s): {', '.join(active_hints) or 'none'})"
+            else:
+                key_source_log = f"Platform ({len(gemini_key_manager.get_all_keys())} server key(s))"
+            flow.line(f"key source     : {key_source_log}")
             async for event in orchestrator.generate_chat_stream(
                 query=request.query,
                 domain=domain_str,
@@ -547,10 +607,15 @@ async def chat_stream_endpoint(
                 event_counts[event_name] += 1
                 if event_name in {"complete", "error"}:
                     terminal_event = event_name
+                    if event_name == "complete":
+                        complete_data = event.get("data") or {}
+                    else:
+                        failure_summary = f"error event: {event.get('message', '-')}"
                 yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
         except UserApiKeyError as uke:
             terminal_event = "error"
             event_counts["error"] += 1
+            failure_summary = f"BYOK error HTTP {uke.status_code}"
             logger.warning(
                 f"[ChatStreamEndpoint] BYOK Gemini error (HTTP {uke.status_code}): {uke.message}"
             )
@@ -563,6 +628,7 @@ async def chat_stream_endpoint(
         except Exception as e:
             terminal_event = "error"
             event_counts["error"] += 1
+            failure_summary = f"error: {type(e).__name__}: {redact_api_keys(e)}"
             logger.error(f"Error in chat stream endpoint: {redact_api_keys(e)}", exc_info=True)
             payload = {
                 "event": "error",
@@ -572,11 +638,21 @@ async def chat_stream_endpoint(
             yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
         finally:
             reset_user_gemini_keys(key_token)
+            elapsed = time.perf_counter() - stream_started
             logger.info(
                 "[ChatStream] stream_completed terminal=%s duration_ms=%.2f event_counts=%s",
                 terminal_event,
-                (time.perf_counter() - stream_started) * 1000,
+                elapsed * 1000,
                 dict(event_counts),
+            )
+            if terminal_event == "complete":
+                summary = f"{_flow_response_summary(complete_data)} | stream_events={dict(event_counts)}"
+            else:
+                summary = f"{failure_summary or 'stream ended without complete event'} | stream_events={dict(event_counts)}"
+            flow.end(
+                ok=terminal_event == "complete",
+                duration_s=elapsed,
+                summary=summary,
             )
 
     return StreamingResponse(

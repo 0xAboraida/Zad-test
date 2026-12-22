@@ -393,3 +393,46 @@ class APIKeyManager:
 
 # Singleton instance of the manager for Gemini
 gemini_key_manager = APIKeyManager(settings.GOOGLE_API_KEYS)
+
+
+class SimpleAPIKeyManager:
+    """Thread-safe round-robin API key manager (independent of Gemini BYOK context)."""
+
+    def __init__(self, keys_string: str):
+        seen = set()
+        self._keys: List[str] = []
+        for raw in (keys_string or "").split(","):
+            k = raw.strip().strip('"').strip("'")
+            if k and k not in seen:
+                seen.add(k)
+                self._keys.append(k)
+        self._index = 0
+        self._lock = threading.Lock()
+
+    def get_next_key(self) -> str:
+        if not self._keys:
+            return ""
+        with self._lock:
+            key = self._keys[self._index]
+            self._index = (self._index + 1) % len(self._keys)
+            return key
+
+    def get_all_keys(self) -> List[str]:
+        """Returns keys starting from the next round-robin index so load spreads evenly."""
+        if not self._keys:
+            return []
+        with self._lock:
+            start = self._index
+            self._index = (self._index + 1) % len(self._keys)
+            return self._keys[start:] + self._keys[:start]
+
+
+_groq_keys_raw = ",".join(
+    part
+    for part in (
+        getattr(settings, "GROQ_API_KEYS", ""),
+        getattr(settings, "GROQ_API_KEY", ""),
+    )
+    if part
+)
+groq_key_manager = SimpleAPIKeyManager(_groq_keys_raw)

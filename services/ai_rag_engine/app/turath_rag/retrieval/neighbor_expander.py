@@ -65,6 +65,7 @@ class TurathNeighborExpander:
         self,
         center: Dict[str, Any],
         neighbors: int,
+        direction: str = "both",
     ) -> List[Dict[str, Any]]:
         parent_id = center.get("parent_id")
         center_index = self._as_int(center.get("child_index"))
@@ -79,8 +80,17 @@ class TurathNeighborExpander:
 
         from qdrant_client.http import models
 
-        low = max(1, center_index - neighbors)
-        high = center_index + neighbors
+        norm_dir = (direction or "both").strip().lower()
+        if norm_dir == "prev":
+            low = max(1, center_index - neighbors)
+            high = center_index
+        elif norm_dir == "next":
+            low = center_index
+            high = center_index + neighbors
+        else:
+            low = max(1, center_index - neighbors)
+            high = center_index + neighbors
+
         scroll_filter = models.Filter(
             must=[
                 models.FieldCondition(
@@ -130,7 +140,11 @@ class TurathNeighborExpander:
         pages = await self.parent_fetcher.fetch_pages_window(book_id, low, high)
         if not pages:
             return None
-        text = "\n\n".join(page_text for _, page_text in pages if page_text.strip())
+        text = "\n\n".join(
+            TurathNeighborExpander._ensure_page_marker((page_text or "").strip(), page)
+            for page, page_text in pages
+            if (page_text or "").strip()
+        )
         if not text.strip():
             return None
         return {
@@ -157,14 +171,19 @@ class TurathNeighborExpander:
         self,
         center: Dict[str, Any],
         neighbors: int = 1,
+        direction: str = "both",
     ) -> Dict[str, Any]:
-        """Returns ``{source, text, chunk_ids, pages}`` for the centre child."""
-        neighbor_count = max(0, int(neighbors or 0))
+        """Returns ``{source, text, chunk_ids, pages, direction, steps}`` for the centre child."""
+        norm_dir = (direction or "both").strip().lower()
+        if norm_dir not in ("keep", "prev", "next", "both"):
+            norm_dir = "both"
+
+        neighbor_count = 0 if norm_dir == "keep" else max(0, min(int(neighbors or 0), self.max_neighbor_span))
         page_start, _ = self._center_pages(center)
 
         if neighbor_count > 0:
             try:
-                chunks = await self._scroll_neighbors(center, neighbor_count)
+                chunks = await self._scroll_neighbors(center, neighbor_count, direction=norm_dir)
                 if chunks:
                     parts: List[str] = []
                     chunk_ids: List[str] = []
@@ -186,7 +205,10 @@ class TurathNeighborExpander:
                             "source": "qdrant",
                             "text": "\n\n".join(parts),
                             "chunk_ids": chunk_ids,
+                            "chunks": chunks,
                             "pages": sorted(pages),
+                            "direction": norm_dir,
+                            "steps": neighbor_count,
                         }
             except Exception as exc:
                 logger.warning(
@@ -198,6 +220,8 @@ class TurathNeighborExpander:
             try:
                 cdn_window = await self._fetch_cdn_window(center, neighbor_count)
                 if cdn_window:
+                    cdn_window["direction"] = norm_dir
+                    cdn_window["steps"] = neighbor_count
                     return cdn_window
             except Exception as exc:
                 logger.warning(
@@ -207,4 +231,7 @@ class TurathNeighborExpander:
                     exc,
                 )
 
-        return self._center_fallback(center)
+        fallback = self._center_fallback(center)
+        fallback["direction"] = "keep"
+        fallback["steps"] = 0
+        return fallback

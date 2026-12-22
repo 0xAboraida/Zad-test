@@ -17,6 +17,7 @@ Why this file?
 import logging
 import re
 import os
+import sys
 import asyncio
 from contextlib import asynccontextmanager
 
@@ -25,7 +26,12 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse
 
 from services.ai_rag_engine.app.api.routes import api_router
-from services.ai_rag_engine.app.observability import JsonLogFormatter, RequestAuditMiddleware
+from services.ai_rag_engine.app.observability import (
+    JsonLogFormatter,
+    PrettyLogFormatter,
+    RequestAuditMiddleware,
+)
+from services.ai_rag_engine.app.config.settings import settings
 from services.ai_rag_engine.app.pipeline.retrieval.retrieval_service import retrieval_service
 from services.ai_rag_engine.app.pipeline.retrieval.parent_child import mongo_pool
 
@@ -70,14 +76,26 @@ class TerminalColorsFormatter(logging.Formatter):
                 
         return msg
 
-# Configure one-line JSON logs. Request IDs are added by the ASGI middleware.
+# Never let an Arabic question/title crash logging on non-UTF-8 consoles.
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        if hasattr(_stream, "reconfigure"):
+            _stream.reconfigure(errors="replace")
+    except Exception:
+        pass
+
+# Default to the clean, readable terminal trace; set LOG_FORMAT=json when
+# shipping logs to a JSON log aggregator.
 handler = logging.StreamHandler()
-handler.setFormatter(JsonLogFormatter())
+if getattr(settings, "LOG_FORMAT", "pretty") == "pretty":
+    handler.setFormatter(PrettyLogFormatter())
+else:
+    handler.setFormatter(JsonLogFormatter())
 logging.basicConfig(level=logging.INFO, handlers=[handler], force=True)
 
-# Silence noisy external libraries
-logging.getLogger("httpx").setLevel(logging.WARNING)
-logging.getLogger("google_genai").setLevel(logging.WARNING)
+# Silence noisy external libraries so the RAG request trace stays clear.
+for noisy_name in ("httpx", "httpcore", "google_genai", "urllib3", "qdrant_client"):
+    logging.getLogger(noisy_name).setLevel(logging.WARNING)
 
 from services.ai_rag_engine.app.config.engine_runtime import engine_manager
 from services.ai_rag_engine.app.turath_rag.api.routes import router as turath_rag_router
@@ -88,15 +106,25 @@ async def lifespan(app: FastAPI):
     active_mode = engine_manager.get_mode()
     # Eagerly initialize MongoDB connections in background ONLY if mongo is needed ('mongo' or 'auto')
     if active_mode in ["mongo", "auto"]:
-        logger.info(f"⏳ Warming up MongoDB clusters in background for active engine mode: [{active_mode.upper()}]...")
+        logger.info(
+            "[Startup] Warming up MongoDB clusters in background | engine=%s",
+            active_mode.upper(),
+        )
         asyncio.create_task(retrieval_service.warm_up_all())
     else:
-        logger.info("⚡ Turath Stateless mode active: Skipping MongoDB warmup (0% Mongo footprint).")
-    
-    logger.info(f"\n✅ Zad-AI RAG Backend Engine Startup Complete! Active Engine: [{active_mode.upper()}]. Ready to serve requests.\n")
+        logger.info(
+            "[Startup] Turath stateless mode active (no MongoDB warmup) | engine=%s",
+            active_mode.upper(),
+        )
+
+    logger.info(
+        "[Startup] Zad-AI RAG backend ready | engine=%s | log_format=%s",
+        active_mode.upper(),
+        getattr(settings, "LOG_FORMAT", "pretty"),
+    )
     yield
-    
-    logger.info("🛑 Shutting down.")
+
+    logger.info("[Shutdown] Zad-AI RAG backend stopping")
     mongo_pool.close_all()
 
 app = FastAPI(title="Zad-AI RAG API", version="1.0.0", lifespan=lifespan)

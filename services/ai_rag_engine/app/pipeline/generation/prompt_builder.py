@@ -215,5 +215,28 @@ def build_prompt(
         "إضافي خارج الإجابة."
     )
 
+    # Child-window path compatibility: the same base/domain prompt is kept, with
+    # a small addendum explaining that one source may contain multiple pages
+    # marked inline with [ص: N] and that each cited page must be one of the
+    # source's allowed citation pages.
+    is_child_window_context = any(
+        str(((getattr(p, "metadata", None) or {}).get("retrieval_mode") or "")).strip().lower()
+        == "child_windows"
+        or str(((getattr(p, "metadata", None) or {}).get("engine") or "")).strip().lower()
+        == "turath_child_windows"
+        for p in (parents or [])
+    )
+    if is_child_window_context:
+        full_prompt_template += (
+            "\n\n[تعليمات توافق مسار النوافذ النصية — child windows]\n"
+            "- قد يحتوي المصدر الواحد على نص من عدة صفحات متجاورة من الباب نفسه، "
+            "وأرقام الصفحات محددة داخل النص بعلامات مثل [ص: 245].\n"
+            "- عند الاستشهاد، اختر الصفحة أو الصفحات التي ورد فيها النص المقتبس فعلًا "
+            "من «صفحات الدليل المتاحة للاستشهاد بهذا المصدر» فقط، ويمكن الجمع بين أكثر "
+            "من صفحة لنفس المصدر في العلامة الداخلية نفسها مثل [[cite:1@245,246]].\n"
+            "- لا تعتبر تعدد الصفحات داخل المصدر الواحد مصادر جديدة، ولا تستشهد بصفحة "
+            "غير مدرجة في قائمة الصفحات المتاحة لذلك المصدر.\n"
+        )
+
     # 4. Inject context and query into the template
     return full_prompt_template.format(context=full_context, query=query)

@@ -160,6 +160,7 @@ class ChildWindowAssemblyTests(unittest.TestCase):
         self.assertEqual(cit["engine"], "turath_child_windows")
         self.assertEqual(cit["source_type"], "book")
         self.assertEqual(cit["hierarchy"], "كتاب الصلاة > باب الأذان")
+        self.assertEqual(cit["chapter_title"], "باب الأذان")
         self.assertEqual(context[0]["page_id"], 245)
         self.assertEqual(context[0]["snippet"], "النص المطابق من الشِلد")
 
@@ -177,6 +178,10 @@ class ChildWindowAssemblyTests(unittest.TestCase):
         self.assertIn("[[cite:", prompt)
         self.assertIn("[[cite:1@17,18;3@42]]", prompt[prompt.index("مثال:"):])
         self.assertIn("لا تخمّن صفحة", prompt)
+        # Child-window compatibility addendum is additive; base prompt is intact.
+        self.assertIn("مسار النوافذ النصية", prompt)
+        self.assertIn("[[cite:1@245,246]]", prompt)
+        self.assertIn("صفحات الدليل المتاحة للاستشهاد بهذا المصدر: 245, 246", context)
 
     def test_page_qualified_citations_are_validated_and_mapped_per_page(self):
         window = build_turath_window(
@@ -321,6 +326,23 @@ class ChildWindowAssemblyTests(unittest.TestCase):
             (11, 12),
         )
 
+    def test_cdn_fallback_text_keeps_page_markers(self):
+        class _FakeParentFetcher:
+            async def fetch_pages_window(self, book_id, low, high):
+                return [(244, "نص سابق"), (245, "نص مطابق"), (246, "نص لاحق")]
+
+        expander = TurathNeighborExpander(
+            cluster_managers={},
+            parent_fetcher=_FakeParentFetcher(),
+        )
+        import asyncio
+
+        result = asyncio.run(expander._fetch_cdn_window(_center(), neighbors=1))
+        self.assertIsNotNone(result)
+        self.assertIn("[ص: 244]", result["text"])
+        self.assertIn("[ص: 245]", result["text"])
+        self.assertIn("[ص: 246]", result["text"])
+
 
 class _FakeSearcher:
     def __init__(self, candidates):
@@ -339,12 +361,27 @@ class _FakeExpander:
     def __init__(self):
         self.expanded = []
 
-    async def expand(self, center, neighbors):
-        self.expanded.append((center["chunk_id"], neighbors))
+    async def expand(self, center, neighbors=0, direction="both"):
+        self.expanded.append((center["chunk_id"], neighbors, direction))
         return {
             "source": "qdrant",
             "text": f"[ص: 245]\n{center.get('fallback_content', '')}",
             "chunk_ids": [center["chunk_id"]],
+        }
+
+
+class _FakeExpansionAgent:
+    def __init__(self, decision=None):
+        self._decision = decision or {"direction": "both", "steps": 1, "reason": "needs context"}
+
+    async def decide_round(self, query, chunks, **kwargs):
+        return {
+            str(c.get("chunk_id")): {
+                "chunk_id": str(c.get("chunk_id")),
+                **self._decision,
+            }
+            for c in chunks
+            if c.get("chunk_id")
         }
 
 
@@ -362,6 +399,7 @@ class ChildWindowRetrieverTests(unittest.IsolatedAsyncioTestCase):
             cluster_managers={},
             searcher=searcher,
             expander=expander,
+            expansion_agent=_FakeExpansionAgent(),
         )
 
         windows = await retriever.retrieve(

@@ -27,6 +27,7 @@ Why an Orchestrator?
 
 from services.ai_rag_engine.app.config.settings import settings
 from services.ai_rag_engine.app.config.key_manager import UserApiKeyError, redact_api_keys
+from services.ai_rag_engine.app.observability import flow
 import time
 import logging
 from typing import AsyncGenerator, Optional
@@ -83,6 +84,81 @@ class PipelineOrchestrator:
         self.preprocessor = QueryPreprocessor()
         self.retrieval_service = retrieval_service
         self.llm_service = llm_service
+
+    @staticmethod
+    def _flow_log_sources(parents: List[Any]) -> None:
+        """Prints a compact, readable summary of every retrieved source window."""
+        for index, parent in enumerate(parents or [], start=1):
+            meta = getattr(parent, "metadata", None) or {}
+            book = str(meta.get("book_title") or meta.get("source") or "?")[:48]
+            chapter = str(meta.get("chapter_title") or "").strip()
+            hierarchy = meta.get("hierarchy")
+            if isinstance(hierarchy, list):
+                hierarchy_txt = " > ".join(str(item) for item in hierarchy if item)
+            elif isinstance(hierarchy, dict):
+                hierarchy_txt = " > ".join(str(item) for item in hierarchy.values() if item)
+            else:
+                hierarchy_txt = str(hierarchy or "")
+            label = (chapter or hierarchy_txt or "-")[:56]
+
+            pages = meta.get("citation_pages")
+            if isinstance(pages, list) and pages:
+                pages_txt = ", ".join(str(p) for p in pages)
+            else:
+                start_page = meta.get("start_page") or meta.get("page_id")
+                end_page = meta.get("end_page") or start_page
+                if start_page and end_page and str(start_page) != str(end_page):
+                    pages_txt = f"{start_page}-{end_page}"
+                else:
+                    pages_txt = str(start_page or "-")
+
+            direction = meta.get("expansion_direction") or "-"
+            steps = meta.get("expansion_steps")
+            expand_txt = f"{direction}:{steps}" if steps not in (None, 0) else str(direction)
+            source_type = meta.get("source_type") or "book"
+            flow.line(
+                f"source #{index:<2} : [{source_type}] {book} | {label} | pages={pages_txt} | expand={expand_txt}"
+            )
+
+    @staticmethod
+    def _flow_log_citations(response_data: Dict[str, Any]) -> None:
+        """Shows how model markers resolved into verified, chapter-groupable citations."""
+        citations = response_data.get("citations") or {}
+        paragraphs = response_data.get("paragraphs") or []
+        citation_items = list(citations.values()) if isinstance(citations, dict) else list(citations or [])
+        flow.line(
+            f"citation schema : {response_data.get('citation_schema_version', '-')} | "
+            f"paragraphs={len(paragraphs)} | verified citation refs={len(citation_items)}"
+        )
+        for paragraph in paragraphs:
+            ids = paragraph.get("citation_ids") or []
+            if ids:
+                shown = ", ".join(str(cid) for cid in ids[:8])
+                suffix = f" (+{len(ids) - 8} more)" if len(ids) > 8 else ""
+                flow.line(f"paragraph #{paragraph.get('index', '?')} : citations=[{shown}]{suffix}")
+
+        chapter_groups: Dict[str, set] = {}
+        for citation in citation_items:
+            if not isinstance(citation, dict):
+                continue
+            key = " | ".join(
+                str(part)
+                for part in (
+                    citation.get("book_title") or "?",
+                    citation.get("chapter_title")
+                    or citation.get("hierarchy")
+                    or citation.get("section_title")
+                    or "-",
+                )
+                if part
+            )
+            page = citation.get("page_id") or citation.get("start_page")
+            chapter_groups.setdefault(key, set())
+            if page is not None:
+                chapter_groups[key].add(str(page))
+        for key, pages in chapter_groups.items():
+            pages_txt = ", ".join(sorted(pages, key=lambda x: (len(x), x))) or "-"
+            flow.line(f"chapter group   : {key} | pages=[{pages_txt}]")
 
     async def _retrieve_via_turath_child_windows(
         self,
@@ -156,6 +232,9 @@ class PipelineOrchestrator:
                     book_title=cur_book,
                     book_id=cur_book_id,
                     target_collection=target_collection,
+                )
+                flow.line(
+                    f"query #{i + 1}       : {' '.join(str(q).split())[:76]} -> {len(windows)} window(s)"
                 )
                 for window in windows:
                     key = getattr(window, "chunk_id", "") or getattr(window, "parent_id", "")
@@ -462,9 +541,8 @@ class PipelineOrchestrator:
         scoped_collection = self._resolve_source_scope_collection(source_scope)
 
         if scoped_collection:
-            logger.info(
-                f"{ORCH_TAG} [STEP 5] 🕌 SCOPED TURATH RETRIEVAL | collection={scoped_collection} "
-                f"| mode={resolved_retrieval_mode}"
+            flow.line(
+                f"route          : SCOPED TURATH | collection={scoped_collection} | mode={resolved_retrieval_mode}"
             )
             parents = await self._retrieve_via_turath(
                 queries=search_queries,
@@ -477,9 +555,7 @@ class PipelineOrchestrator:
             return parents, "turath", resolved_retrieval_mode
 
         if active_mode == "turath":
-            logger.info(
-                f"{ORCH_TAG} [STEP 5] ⚡ TURATH STATELESS RETRIEVAL (0% Mongo) | mode={resolved_retrieval_mode}"
-            )
+            flow.line(f"route          : TURATH STATELESS (0% Mongo) | mode={resolved_retrieval_mode}")
             parents = await self._retrieve_via_turath(
                 queries=search_queries,
                 domain=domain,
@@ -490,7 +566,7 @@ class PipelineOrchestrator:
             return parents, "turath", resolved_retrieval_mode
 
         if active_mode == "mongo":
-            logger.info(f"{ORCH_TAG} [STEP 5] 🍃 MONGO HYBRID RETRIEVAL")
+            flow.line("route          : MONGO HYBRID")
             parents = await self.retrieval_service.retrieve_multi(
                 queries=search_queries,
                 domain=domain,
@@ -500,8 +576,8 @@ class PipelineOrchestrator:
             )
             return parents, "mongo", "parent"
 
-        logger.info(
-            f"{ORCH_TAG} [STEP 5] 🛡️ AUTO-ROUTER RETRIEVAL (Primary: Turath, Fallback: Mongo) | mode={resolved_retrieval_mode}"
+        flow.line(
+            f"route          : AUTO-ROUTER (primary=Turath, fallback=Mongo) | mode={resolved_retrieval_mode}"
         )
         try:
             parents = await self._retrieve_via_turath(
@@ -512,7 +588,7 @@ class PipelineOrchestrator:
                 retrieval_mode=resolved_retrieval_mode,
             )
             if not parents:
-                logger.warning(f"{ORCH_TAG} [Auto-Router] Turath returned 0 results. Triggering automatic Fallback to Mongo!")
+                flow.note("Turath returned 0 results -> automatic fallback to Mongo")
                 parents = await self.retrieval_service.retrieve_multi(
                     queries=search_queries,
                     domain=domain,
@@ -523,7 +599,7 @@ class PipelineOrchestrator:
                 return parents, "mongo (fallback)", "parent"
             return parents, "turath", resolved_retrieval_mode
         except Exception as err:
-            logger.warning(f"{ORCH_TAG} [Auto-Router] Turath error ({err}). Triggering automatic Fallback to Mongo!")
+            flow.note(f"Turath error ({err}) -> automatic fallback to Mongo")
             parents = await self.retrieval_service.retrieve_multi(
                 queries=search_queries,
                 domain=domain,
@@ -544,28 +620,25 @@ class PipelineOrchestrator:
     ) -> Tuple[Optional[dict], List[str], List[Dict[str, Any]], Optional[str]]:
         has_explicit_filters = getattr(classification, "has_filters", False)
         if not has_explicit_filters:
-            logger.info(f"{ORCH_TAG} [STEP 2] FAST PATH ⚡: No explicit filters requested (has_filters=False).")
             rewritten_sq = classification.search_query if classification.search_query else query
-            logger.info(f"      {PREP_TAG} Classical Search Query: '{rewritten_sq}'")
-            logger.info(f"      {PREP_TAG} Bypassed LLM 2 preprocessing (~3.5s saved).")
-            logger.info("-" * 70)
+            flow.line("plan           : FAST PATH (no explicit filters; LLM-2 preprocessing bypassed)")
+            flow.line(f"search query   : {' '.join(str(rewritten_sq).split())[:220]}")
             return None, [rewritten_sq], [{}], getattr(classification, "raw_madhhab_mention", None)
 
-        logger.info(f"{ORCH_TAG} [STEP 2] QUERY REWRITING & METADATA EXTRACTION (Gemini)")
+        flow.line("plan           : QUERY REWRITING & METADATA EXTRACTION (LLM-2)")
         prep_start_time = time.time()
-        logger.info(f"      {PREP_TAG} Explicit filters detected. Analyzing user query with Catalog Schema: '{query}'")
+        flow.line(f"analyzing      : {' '.join(str(query).split())[:220]}")
         preprocessing_result = await self.preprocessor.process_query(
             user_input=query, chat_history=chat_history, domain=domain
         )
         prep_time = time.time() - prep_start_time
-        logger.info(f"      {PREP_TAG} Total distinct questions detected: {preprocessing_result.total_questions}")
-        logger.info(f"      {TIMER_TAG} Query Classification Phase took {prep_time:.2f}s")
-        logger.info("-" * 70)
+        flow.line(
+            f"llm-2 result   : questions={preprocessing_result.total_questions} | took={prep_time:.2f}s"
+        )
 
-        logger.info(f"{ORCH_TAG} [STEP 3] GUARDRAILS & ROUTING")
         unsafe_questions = [q for q in preprocessing_result.questions if not q.is_safe]
         if unsafe_questions:
-            logger.warning("      [Guardrail] Rejected query: flagged as unsafe or out-of-domain.")
+            flow.note("guardrail rejected query: flagged as unsafe or out-of-domain")
             dynamic_rejection = getattr(unsafe_questions[0], "rejection_message", None)
             apology_msg = dynamic_rejection or (
                 "أعتذر، أنا زاد، مساعد متخصص في العلوم الشرعية والعلوم المرتبطة بها، ولذلك لا أستطيع الإجابة عن الأسئلة الخارجة عن نطاق تخصصي.\n\n"
@@ -586,7 +659,7 @@ class PipelineOrchestrator:
 
         ambiguous_questions = [q for q in preprocessing_result.questions if q.is_ambiguous]
         if ambiguous_questions:
-            logger.warning("      [Guardrail] Rejected query: flagged as ambiguous.")
+            flow.note("guardrail rejected query: flagged as ambiguous")
             clarification_msg = ambiguous_questions[0].clarification_message or "عذراً، سؤالك غير واضح. هل يمكنك تحديد ما تقصده بدقة؟"
             if session_id:
                 await memory_service.add_interaction(session_id, query, clarification_msg)
@@ -627,12 +700,34 @@ class PipelineOrchestrator:
     ) -> AsyncGenerator[dict, None]:
         """Streams real-time pipeline stages, retrieved source book titles, and LLM tokens."""
         global_start_time = time.time()
+        flow.stage(1, 8, "QUESTION INTAKE & MEMORY (STREAM)")
+        flow.line(f"question       : {' '.join(str(query).split())[:420]}")
+        flow.line(f"session        : {session_id if session_id is not None else '-'}")
         try:
             yield {"event": "stage", "step": "classify", "label": "جاري فهم السؤال وتحديد المجال الشرعي…"}
+            mem_start = time.time()
             chat_history = await memory_service.get_history(session_id)
+            history_lines = len(chat_history.splitlines()) if chat_history else 0
+            flow.line(
+                f"history        : {f'loaded {history_lines} line(s)' if chat_history else 'none (new session)'} "
+                f"| took={time.time() - mem_start:.2f}s"
+            )
+
+            flow.stage(2, 8, "INTENT & DOMAIN CLASSIFICATION")
+            clf_start = time.time()
             classification = await self.classifier.classify_query(query=query, chat_history=chat_history)
+            clf_time = time.time() - clf_start
+            flow.line(f"intent         : {classification.intent}")
+            flow.line(f"domain         : {classification.domain or '(keep requested domain)'} | requested={domain}")
+            flow.line(
+                f"explicit filter: {'yes' if getattr(classification, 'has_filters', False) else 'no'} "
+                f"| madhhab hint={getattr(classification, 'raw_madhhab_mention', None) or '-'}"
+                f" | search_query={getattr(classification, 'search_query', None) or '-'}"
+            )
+            flow.line(f"classifier time: {clf_time:.2f}s")
 
             if classification.intent in ["GREETING", "APP_CAPABILITIES", "CATALOG_INQUIRY", "OUT_OF_SCOPE", "AMBIGUOUS"]:
+                flow.line(f"route          : DIRECT RESPONSE ({classification.intent}) — retrieval skipped")
                 yield {"event": "stage", "step": "direct", "label": "جاري إعداد الرد المباشر…"}
                 if classification.intent == "CATALOG_INQUIRY":
                     from services.ai_rag_engine.app.pipeline.preprocessing.catalog_manager import catalog_manager
@@ -641,6 +736,8 @@ class PipelineOrchestrator:
                     direct_msg = self._build_direct_intent_message(classification)
                 if session_id:
                     await memory_service.add_interaction(session_id, query, direct_msg)
+                flow.stage(8, 8, "RESPONSE READY")
+                flow.line(f"answer         : direct | chars={len(direct_msg)} | citations=0")
                 yield {
                     "event": "complete",
                     "data": {
@@ -657,6 +754,7 @@ class PipelineOrchestrator:
                 domain = classification.domain
             elif domain == "auto":
                 domain = "الحديث"
+            flow.line(f"active domain  : {domain}")
 
             if getattr(classification, "has_filters", False):
                 yield {
@@ -666,6 +764,7 @@ class PipelineOrchestrator:
                     "label": f"المجال: {domain} — جاري تحليل الكتب والمصادر المحددة…",
                 }
 
+            flow.stage(3, 8, "QUERY PLANNING")
             early_resp, search_queries, multi_filters, global_madhhab = await self._build_search_plan(
                 query=query,
                 domain=domain,
@@ -675,11 +774,18 @@ class PipelineOrchestrator:
                 response_mode=response_mode,
             )
             if early_resp is not None:
+                flow.line(f"short-circuit  : handled before retrieval | chars={len(str(early_resp.get('answer') or ''))}")
+                flow.stage(8, 8, "RESPONSE READY")
                 yield {"event": "complete", "data": early_resp}
                 return
 
             multi_filters = self._apply_forced_book_filter(multi_filters, book_id)
+            flow.line(
+                f"queries        : {len(search_queries)} | madhhab={global_madhhab or '-'} "
+                f"| filters={[list(f.keys()) for f in multi_filters if f] or 'none'}"
+            )
 
+            flow.stage(4, 8, "RETRIEVAL")
             yield {
                 "event": "stage",
                 "step": "retrieve",
@@ -687,177 +793,6 @@ class PipelineOrchestrator:
                 "label": f"المجال: {domain} — جاري البحث في أمهات كتب التراث…",
             }
 
-            parents, engine_used, retrieval_mode_used = await self._run_retrieval_by_mode(
-                search_queries=search_queries,
-                domain=domain,
-                global_madhhab=global_madhhab,
-                multi_filters=multi_filters,
-                preferred_engine=preferred_engine,
-                retrieval_mode=retrieval_mode,
-                source_scope=source_scope,
-            )
-
-            fatwa_parents = await self._retrieve_fatwa_parents(
-                query,
-                book_id=book_id,
-                source_scope=source_scope,
-            )
-            if fatwa_parents:
-                parents = list(parents or []) + fatwa_parents
-
-            if not parents:
-                apology_msg = "عذراً، لم أتمكن من العثور على معلومات دقيقة في المصادر والكتب المعتمدة لدي للإجابة على هذا السؤال."
-                if session_id:
-                    await memory_service.add_interaction(session_id, query, apology_msg)
-                yield {
-                    "event": "complete",
-                    "data": {
-                        "answer": apology_msg,
-                        "citations": {},
-                        "domain": domain,
-                        "response_mode": response_mode,
-                        "context": [],
-                        "retrieval_mode_used": retrieval_mode_used,
-                    },
-                }
-                return
-
-            books = self._extract_book_titles(parents)
-            yield {
-                "event": "sources",
-                "domain": domain,
-                "count": len(parents),
-                "books": books[:6],
-                "label": f"تم استرجاع {len(parents)} مراجع — جاري صياغة الإجابة وتوثيق الأدلة…",
-            }
-
-            explicit_queries_for_llm = "\n".join([f"- {q}" for q in search_queries])
-            combined_query = (
-                f"سؤال المستخدم الأصلي:\n{query}\n\n"
-                f"محاور البحث التي تم استخراجها:\n{explicit_queries_for_llm}"
-            )
-
-            async for llm_ev in self.llm_service.astream_response(
-                query=combined_query,
-                domain=domain,
-                parents=parents,
-                chat_history=chat_history,
-                response_mode=response_mode,
-            ):
-                if llm_ev.get("event") == "complete":
-                    response_data = llm_ev["data"]
-                    if session_id:
-                        await memory_service.add_interaction(session_id, query, response_data.get("answer", ""))
-                    if isinstance(response_data, dict):
-                        response_data["engine_used"] = engine_used
-                        response_data["retrieval_mode_used"] = retrieval_mode_used
-                        if settings.RETURN_CONTEXT_CHUNKS:
-                            response_data["context"] = self._build_context_items(parents, engine_used)
-                    logger.info(
-                        f"{ORCH_TAG} [STREAM TOTAL TIME] Pipeline completed in {time.time() - global_start_time:.2f}s"
-                    )
-                    yield {"event": "complete", "data": response_data}
-                else:
-                    yield llm_ev
-
-        except UserApiKeyError:
-            raise
-        except Exception as e:
-            logger.error(f"[Orchestrator] Stream error: {redact_api_keys(e)}", exc_info=True)
-            yield {
-                "event": "error",
-                "status_code": 500,
-                "message": "حدث خطأ غير متوقع في معالجة طلبك.",
-            }
-
-    async def generate_chat_response(
-        self,
-        query: str,
-        domain: str,
-        session_id: Optional[Union[int, str]] = None,
-        response_mode: str = "student",
-        preferred_engine: Optional[str] = None,
-        retrieval_mode: Optional[str] = None,
-        book_id: Optional[int] = None,
-        source_scope: Optional[str] = None,
-    ) -> dict:
-        logger.info(f"\n{'=' * 70}")
-        logger.info(f"{ORCH_TAG} NEW CHAT REQUEST")
-        logger.info(f"      Session ID : {session_id}")
-        logger.info(f"      Domain     : {domain}")
-        logger.info(f"      Mode       : {response_mode}")
-        logger.info(f"      Query      : {query}")
-        logger.info("-" * 70)
-
-        global_start_time = time.time()
-        try:
-            # Step 1: Memory
-            logger.info(f"{ORCH_TAG} [STEP 1] MEMORY RETRIEVAL")
-            mem_start = time.time()
-
-            # Fetch previous conversation from memory
-            # pyrefly: ignore [bad-argument-type]
-            chat_history = await memory_service.get_history(session_id)
-            if chat_history:
-                logger.info(f"      {MEM_TAG} Fetched history for session_id={session_id}")
-            else:
-                logger.info(f"      {MEM_TAG} No prior history found.")
-            
-            logger.info(f"      {TIMER_TAG} Memory Retrieval took {time.time() - mem_start:.2f}s")
-            logger.info("-" * 70)
-
-            # Step 1.5: Rapid Intent & Domain Classification (ZadClassifier)
-            logger.info(f"{ORCH_TAG} [STEP 1.5] RAPID INTENT & DOMAIN CLASSIFICATION")
-            clf_start = time.time()
-            classification = await self.classifier.classify_query(query=query, chat_history=chat_history)
-            clf_time = time.time() - clf_start
-            logger.info(f"      {PREP_TAG} Detected Intent: '{classification.intent}' | Domain: '{classification.domain}' (took {clf_time:.2f}s)")
-
-            # Instant Short-Circuit Routing for Non-Scientific queries:
-            if classification.intent in ["GREETING", "APP_CAPABILITIES", "CATALOG_INQUIRY", "OUT_OF_SCOPE", "AMBIGUOUS"]:
-                logger.info(f"      {PREP_TAG} Fast Path Triggered for Intent='{classification.intent}'. Returning direct response without RAG.")
-
-                if classification.intent == "CATALOG_INQUIRY":
-                    from services.ai_rag_engine.app.pipeline.preprocessing.catalog_manager import catalog_manager
-                    direct_msg = await catalog_manager.answer_inquiry(query=query, chat_history=chat_history)
-                else:
-                    direct_msg = self._build_direct_intent_message(classification)
-
-                if session_id:
-                    await memory_service.add_interaction(session_id, query, direct_msg)
-
-                return {
-                    "answer": direct_msg,
-                    "citations": {},
-                    "domain": classification.domain or domain,
-                    "response_mode": response_mode,
-                    "intent": classification.intent,
-                }
-
-            # If Islamic science, update domain
-            if classification.domain:
-                domain = classification.domain
-                logger.info(f"      {PREP_TAG} Proceeding with Scientific Domain: {domain}")
-            elif domain == "auto":
-                domain = "الحديث"
-                logger.info(f"      {PREP_TAG} Auto-domain defaulted to: {domain}")
-
-            logger.info("-" * 70)
-
-            early_resp, search_queries, multi_filters, global_madhhab = await self._build_search_plan(
-                query=query,
-                domain=domain,
-                chat_history=chat_history,
-                classification=classification,
-                session_id=session_id,
-                response_mode=response_mode,
-            )
-            if early_resp is not None:
-                return early_resp
-
-            multi_filters = self._apply_forced_book_filter(multi_filters, book_id)
-
-            # Step 5: Retrieval (Dynamic routing based on runtime engine mode)
             retrieval_start_time = time.time()
             parents, engine_used, retrieval_mode_used = await self._run_retrieval_by_mode(
                 search_queries=search_queries,
@@ -877,26 +812,224 @@ class PipelineOrchestrator:
             if fatwa_parents:
                 parents = list(parents or []) + fatwa_parents
 
-            logger.info(f"      {TIMER_TAG} Total Retrieval Pipeline took {time.time() - retrieval_start_time:.2f}s")
-            logger.info(f"      {RET_TAG} Found {len(parents) if parents else 0} parent context chunks.")
-
-            if parents:
-                logger.info(f"      {RET_TAG} Extracted Sources:")
-                for i, p in enumerate(parents, 1):
-                    meta = p.metadata
-                    hierarchy = meta.get("hierarchy", "N/A")
-                    book_title = meta.get("book_title", "N/A")
-                    author = meta.get("author", "N/A")
-                    hierarchy_str = " > ".join([str(h) for h in hierarchy]) if isinstance(hierarchy, list) else str(hierarchy)
-                    if len(hierarchy_str) > 60:
-                        hierarchy_str = hierarchy_str[:57] + "..."
-                    logger.info(f"      {RET_TAG}      {i}. {book_title} ({author}) | {hierarchy_str}")
+            flow.line(f"engine used    : {engine_used} | retrieval_mode={retrieval_mode_used}")
+            if fatwa_parents:
+                flow.line(f"fatwa extra    : {len(fatwa_parents)} source(s) appended")
+            flow.line(
+                f"result         : {len(parents) if parents else 0} source window(s) "
+                f"| took={time.time() - retrieval_start_time:.2f}s"
+            )
 
             if not parents:
-                logger.warning(f"      [Retrieval] No related texts found for query in domain='{domain}'.")
+                flow.note("no related texts found in the approved sources")
                 apology_msg = "عذراً، لم أتمكن من العثور على معلومات دقيقة في المصادر والكتب المعتمدة لدي للإجابة على هذا السؤال."
                 if session_id:
                     await memory_service.add_interaction(session_id, query, apology_msg)
+                flow.stage(8, 8, "RESPONSE READY")
+                flow.line(f"answer         : retrieval apology | chars={len(apology_msg)} | citations=0")
+                yield {
+                    "event": "complete",
+                    "data": {
+                        "answer": apology_msg,
+                        "citations": {},
+                        "domain": domain,
+                        "response_mode": response_mode,
+                        "context": [],
+                        "retrieval_mode_used": retrieval_mode_used,
+                    },
+                }
+                return
+
+            flow.stage(5, 8, "CONTEXT & SOURCES")
+            self._flow_log_sources(parents)
+
+            books = self._extract_book_titles(parents)
+            yield {
+                "event": "sources",
+                "domain": domain,
+                "count": len(parents),
+                "books": books[:6],
+                "label": f"تم استرجاع {len(parents)} مراجع — جاري صياغة الإجابة وتوثيق الأدلة…",
+            }
+
+            flow.stage(6, 8, "LLM GENERATION (STREAMING)")
+            yield {"event": "stage", "step": "generate", "label": "جاري صياغة الإجابة وتوثيق الأدلة…"}
+            gen_start_time = time.time()
+            explicit_queries_for_llm = "\n".join([f"- {q}" for q in search_queries])
+            combined_query = (
+                f"سؤال المستخدم الأصلي:\n{query}\n\n"
+                f"محاور البحث التي تم استخراجها:\n{explicit_queries_for_llm}"
+            )
+
+            async for llm_ev in self.llm_service.astream_response(
+                query=combined_query,
+                domain=domain,
+                parents=parents,
+                chat_history=chat_history,
+                response_mode=response_mode,
+            ):
+                if llm_ev.get("event") == "complete":
+                    response_data = llm_ev["data"]
+                    flow.line(f"generation time: {time.time() - gen_start_time:.2f}s")
+                    if session_id:
+                        await memory_service.add_interaction(session_id, query, response_data.get("answer", ""))
+
+                    flow.stage(7, 8, "CITATION VERIFICATION")
+                    self._flow_log_citations(response_data)
+
+                    flow.stage(8, 8, "RESPONSE READY")
+                    answer_text = str(response_data.get("answer") or "")
+                    flow.line(
+                        f"answer         : chars={len(answer_text)} | citations={len(response_data.get('citations') or {})} "
+                        f"| total={time.time() - global_start_time:.2f}s"
+                    )
+
+                    if isinstance(response_data, dict):
+                        response_data["engine_used"] = engine_used
+                        response_data["retrieval_mode_used"] = retrieval_mode_used
+                        if settings.RETURN_CONTEXT_CHUNKS:
+                            response_data["context"] = self._build_context_items(parents, engine_used)
+                    yield {"event": "complete", "data": response_data}
+                else:
+                    yield llm_ev
+
+        except UserApiKeyError:
+            raise
+        except Exception as e:
+            flow.note(f"pipeline error: {type(e).__name__}: {redact_api_keys(e)}", level=logging.ERROR)
+            logger.error(f"[Orchestrator] Stream error: {redact_api_keys(e)}", exc_info=True)
+            yield {
+                "event": "error",
+                "status_code": 500,
+                "message": "حدث خطأ غير متوقع في معالجة طلبك.",
+            }
+
+    async def generate_chat_response(
+        self,
+        query: str,
+        domain: str,
+        session_id: Optional[Union[int, str]] = None,
+        response_mode: str = "student",
+        preferred_engine: Optional[str] = None,
+        retrieval_mode: Optional[str] = None,
+        book_id: Optional[int] = None,
+        source_scope: Optional[str] = None,
+    ) -> dict:
+        global_start_time = time.time()
+        flow.stage(1, 8, "QUESTION INTAKE & MEMORY")
+        flow.line(f"question       : {' '.join(str(query).split())[:420]}")
+        flow.line(f"session        : {session_id if session_id is not None else '-'}")
+        try:
+            # Stage 1: Memory
+            mem_start = time.time()
+            # pyrefly: ignore [bad-argument-type]
+            chat_history = await memory_service.get_history(session_id)
+            history_lines = len(chat_history.splitlines()) if chat_history else 0
+            flow.line(
+                f"history        : {f'loaded {history_lines} line(s)' if chat_history else 'none (new session)'} "
+                f"| took={time.time() - mem_start:.2f}s"
+            )
+
+            # Stage 2: Rapid Intent & Domain Classification (ZadClassifier)
+            flow.stage(2, 8, "INTENT & DOMAIN CLASSIFICATION")
+            clf_start = time.time()
+            classification = await self.classifier.classify_query(query=query, chat_history=chat_history)
+            clf_time = time.time() - clf_start
+            flow.line(f"intent         : {classification.intent}")
+            flow.line(f"domain         : {classification.domain or '(keep requested domain)'} | requested={domain}")
+            flow.line(
+                f"explicit filter: {'yes' if getattr(classification, 'has_filters', False) else 'no'} "
+                f"| madhhab hint={getattr(classification, 'raw_madhhab_mention', None) or '-'}"
+                f" | search_query={getattr(classification, 'search_query', None) or '-'}"
+            )
+            flow.line(f"classifier time: {clf_time:.2f}s")
+
+            # Instant Short-Circuit Routing for Non-Scientific queries:
+            if classification.intent in ["GREETING", "APP_CAPABILITIES", "CATALOG_INQUIRY", "OUT_OF_SCOPE", "AMBIGUOUS"]:
+                flow.line(f"route          : DIRECT RESPONSE ({classification.intent}) — retrieval skipped")
+                if classification.intent == "CATALOG_INQUIRY":
+                    from services.ai_rag_engine.app.pipeline.preprocessing.catalog_manager import catalog_manager
+                    direct_msg = await catalog_manager.answer_inquiry(query=query, chat_history=chat_history)
+                else:
+                    direct_msg = self._build_direct_intent_message(classification)
+
+                if session_id:
+                    await memory_service.add_interaction(session_id, query, direct_msg)
+
+                flow.stage(8, 8, "RESPONSE READY")
+                flow.line(f"answer         : direct | chars={len(direct_msg)} | citations=0")
+                return {
+                    "answer": direct_msg,
+                    "citations": {},
+                    "domain": classification.domain or domain,
+                    "response_mode": response_mode,
+                    "intent": classification.intent,
+                }
+
+            # If Islamic science, update domain
+            if classification.domain:
+                domain = classification.domain
+            elif domain == "auto":
+                domain = "الحديث"
+            flow.line(f"active domain  : {domain}")
+
+            # Stage 3: Search planning
+            flow.stage(3, 8, "QUERY PLANNING")
+            early_resp, search_queries, multi_filters, global_madhhab = await self._build_search_plan(
+                query=query,
+                domain=domain,
+                chat_history=chat_history,
+                classification=classification,
+                session_id=session_id,
+                response_mode=response_mode,
+            )
+            if early_resp is not None:
+                flow.line(f"short-circuit  : handled before retrieval | chars={len(str(early_resp.get('answer') or ''))}")
+                flow.stage(8, 8, "RESPONSE READY")
+                return early_resp
+
+            multi_filters = self._apply_forced_book_filter(multi_filters, book_id)
+            flow.line(
+                f"queries        : {len(search_queries)} | madhhab={global_madhhab or '-'} "
+                f"| filters={[list(f.keys()) for f in multi_filters if f] or 'none'}"
+            )
+
+            # Stage 4: Retrieval (Dynamic routing based on runtime engine mode)
+            flow.stage(4, 8, "RETRIEVAL")
+            retrieval_start_time = time.time()
+            parents, engine_used, retrieval_mode_used = await self._run_retrieval_by_mode(
+                search_queries=search_queries,
+                domain=domain,
+                global_madhhab=global_madhhab,
+                multi_filters=multi_filters,
+                preferred_engine=preferred_engine,
+                retrieval_mode=retrieval_mode,
+                source_scope=source_scope,
+            )
+
+            fatwa_parents = await self._retrieve_fatwa_parents(
+                query,
+                book_id=book_id,
+                source_scope=source_scope,
+            )
+            if fatwa_parents:
+                parents = list(parents or []) + fatwa_parents
+
+            flow.line(f"engine used    : {engine_used} | retrieval_mode={retrieval_mode_used}")
+            if fatwa_parents:
+                flow.line(f"fatwa extra    : {len(fatwa_parents)} source(s) appended")
+            flow.line(
+                f"result         : {len(parents) if parents else 0} source window(s) "
+                f"| took={time.time() - retrieval_start_time:.2f}s"
+            )
+
+            if not parents:
+                flow.note("no related texts found in the approved sources")
+                apology_msg = "عذراً، لم أتمكن من العثور على معلومات دقيقة في المصادر والكتب المعتمدة لدي للإجابة على هذا السؤال."
+                if session_id:
+                    await memory_service.add_interaction(session_id, query, apology_msg)
+                flow.stage(8, 8, "RESPONSE READY")
+                flow.line(f"answer         : retrieval apology | chars={len(apology_msg)} | citations=0")
                 return {
                     "answer": apology_msg,
                     "citations": {},
@@ -906,10 +1039,12 @@ class PipelineOrchestrator:
                     "retrieval_mode_used": retrieval_mode_used,
                 }
 
-            logger.info("-" * 70)
+            # Stage 5: Context & sources
+            flow.stage(5, 8, "CONTEXT & SOURCES")
+            self._flow_log_sources(parents)
 
-            # Step 6: Generation
-            logger.info(f"{ORCH_TAG} [STEP 6] RESPONSE GENERATION")
+            # Stage 6: Generation
+            flow.stage(6, 8, "LLM GENERATION")
             gen_start_time = time.time()
             explicit_queries_for_llm = "\n".join([f"- {q}" for q in search_queries])
             combined_query = (
@@ -920,15 +1055,22 @@ class PipelineOrchestrator:
             response_data = await self.llm_service.generate_response(
                 query=combined_query, domain=domain, parents=parents, chat_history=chat_history, response_mode=response_mode
             )
-            logger.info(f"      {TIMER_TAG} Generation Phase took {time.time() - gen_start_time:.2f}s")
+            flow.line(f"generation time: {time.time() - gen_start_time:.2f}s")
 
             if session_id:
                 await memory_service.add_interaction(session_id, query, response_data.get("answer", ""))
 
-            logger.info("-" * 70)
-            end_time = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-            logger.info(f"{ORCH_TAG} [TOTAL TIME] Pipeline completed successfully in {time.time() - global_start_time:.2f}s at [{end_time}]")
-            logger.info("=" * 70 + "\n")
+            # Stage 7: Citation verification
+            flow.stage(7, 8, "CITATION VERIFICATION")
+            self._flow_log_citations(response_data)
+
+            # Stage 8: Response assembly
+            flow.stage(8, 8, "RESPONSE READY")
+            answer_text = str(response_data.get("answer") or "")
+            flow.line(
+                f"answer         : chars={len(answer_text)} | citations={len(response_data.get('citations') or {})} "
+                f"| total={time.time() - global_start_time:.2f}s"
+            )
 
             if isinstance(response_data, dict):
                 response_data["engine_used"] = engine_used
@@ -939,6 +1081,7 @@ class PipelineOrchestrator:
         except UserApiKeyError:
             raise
         except Exception as e:
+            flow.note(f"pipeline error: {type(e).__name__}: {redact_api_keys(e)}", level=logging.ERROR)
             logger.error(f"[Orchestrator] Unexpected error during pipeline execution: {redact_api_keys(e)}", exc_info=True)
             return {
                 "answer": "حدث خطأ غير متوقع في معالجة طلبك.",

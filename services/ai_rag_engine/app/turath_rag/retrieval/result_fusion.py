@@ -35,7 +35,19 @@ class ResultFusion:
 
                 if item_id not in scores:
                     scores[item_id] = 0.0
-                    item_map[item_id] = item
+                    item_map[item_id] = item.copy()
+                else:
+                    # Preserve all raw scores when the same chunk appears in multiple lists
+                    existing = item_map[item_id]
+                    for score_key in ("dense_score", "sparse_score", "rerank_score", "collection_rrf_score"):
+                        if existing.get(score_key) is None and item.get(score_key) is not None:
+                            existing[score_key] = item[score_key]
+                        elif (
+                            item.get(score_key) is not None
+                            and existing.get(score_key) is not None
+                            and float(item[score_key]) > float(existing[score_key])
+                        ):
+                            existing[score_key] = item[score_key]
 
                 scores[item_id] += 1.0 / (k + rank)
 

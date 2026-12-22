@@ -200,7 +200,10 @@ class TurathCollectionSearcher:
                         with_payload=True,
                     )
                     points = fallback_res.points if hasattr(fallback_res, "points") else (fallback_res or [])
-                return _to_results(points)
+                results = _to_results(points)
+                for item in results:
+                    item["dense_score"] = item.get("score")
+                return results
 
             async def _sparse_search() -> List[Dict[str, Any]]:
                 if not sparse_query:
@@ -219,7 +222,10 @@ class TurathCollectionSearcher:
                         with_payload=True,
                     )
                     points = res.points if hasattr(res, "points") else (res or [])
-                    return _to_results(points)
+                    results = _to_results(points)
+                    for item in results:
+                        item["sparse_score"] = item.get("score")
+                    return results
                 except Exception as se:
                     logger.warning(
                         f"[TurathCollectionSearcher] Sparse search failed on {collection_name} ({se}). "
@@ -241,11 +247,14 @@ class TurathCollectionSearcher:
 
             if sparse_results:
                 from .result_fusion import ResultFusion
-                return ResultFusion.rrf_merge(
+                fused = ResultFusion.rrf_merge(
                     [dense_results, sparse_results],
                     k=turath_config.rrf_k,
                     top_n=top_k * 2,
                 )
+                for item in fused:
+                    item["collection_rrf_score"] = item.get("rrf_score")
+                return fused
             return dense_results
 
         except Exception as e:

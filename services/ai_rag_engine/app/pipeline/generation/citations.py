@@ -101,6 +101,7 @@ def prepare_citations_payloads(parents: List[RetrievedParent]) -> Tuple[Dict[str
             "part": str(m.get("part")) if m.get("part") is not None else None,
             "page_id": page_id,
             "hierarchy": hierarchy_str,
+            "chapter_title": m.get("chapter_title") or None,
             "source_url": m.get("source_url", m.get("link", m.get("url", ""))),
         }
 

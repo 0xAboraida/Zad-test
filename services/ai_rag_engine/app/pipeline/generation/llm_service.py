@@ -21,6 +21,7 @@ from typing import AsyncGenerator, List, Any, Optional
 
 from services.ai_rag_engine.app.models.LLM import get_llm_model, ModelType
 from services.ai_rag_engine.app.config.settings import settings
+from services.ai_rag_engine.app.observability import flow
 from services.ai_rag_engine.app.pipeline.generation.prompt_builder import build_prompt
 from services.ai_rag_engine.app.pipeline.generation.citations import (
     prepare_citations_payloads,
@@ -341,13 +342,22 @@ class LLMService:
         messages.append(HumanMessage(content=query))
 
         input_tokens = self._estimate_tokens(system_prompt + query)
-        logger.info(
-            f"[LLMService] Starting generation for domain='{domain}' | estimated_input_tokens=~{input_tokens}"
-        )
-
         byok_active = is_using_user_keys()
         primary_provider = "gemini" if byok_active else getattr(settings, "PRIMARY_PROVIDER", "gemini").lower()
         fallback_provider = getattr(settings, "FALLBACK_PROVIDER", "groq").lower()
+        flow.line(
+            f"prompt         : domain={domain} | mode={response_mode} | chars={len(system_prompt)} "
+            f"| est_input_tokens=~{input_tokens} | history={'yes' if chat_history else 'no'} "
+            f"| messages={len(messages)}"
+        )
+        flow.line(
+            f"prompt sources : context_chunks={len(parents)} | citation_slots={len(all_citations)} "
+            f"| ids={sorted(int(k.split('_')[1]) for k in all_citations.keys()) if all_citations else []}"
+        )
+        flow.line(
+            f"provider plan  : primary={primary_provider} | fallback={fallback_provider} "
+            f"| key_source={'BYOK' if byok_active else 'platform'}"
+        )
         return all_citations, context_payload, messages, input_tokens, primary_provider, fallback_provider
 
     def _finalize_generation_output(
@@ -378,14 +388,21 @@ class LLMService:
             if exact_input:
                 input_tokens = exact_input
 
-        logger.info(
-            f"      [LLMService] Generation complete | available_source_ids={sorted(available_ids)} | actual_input_tokens={input_tokens} actual_output_tokens={output_tokens}"
+        flow.line(
+            f"llm tokens     : input={input_tokens} | output={output_tokens} "
+            f"| raw_answer_chars={len(full_generated_text)} | available_source_ids={sorted(available_ids)}"
         )
 
         structured = build_structured_citation_response(
             full_generated_text,
             all_citations,
             logger=logger,
+        )
+        cited_paragraphs = sum(1 for p in structured.paragraphs if p.citation_ids)
+        flow.line(
+            f"citation parse : paragraphs={len(structured.paragraphs)} | cited_paragraphs={cited_paragraphs} "
+            f"| uncited_paragraphs={len(structured.paragraphs) - cited_paragraphs} "
+            f"| verified_page_refs={len(structured.citations)}"
         )
 
         response_dict: dict[str, Any] = {
@@ -428,7 +445,7 @@ class LLMService:
             response_mode=response_mode,
         )
 
-        logger.info(f"[LLMService] Attempting streaming generation with Primary Provider: '{primary_provider}'")
+        flow.line(f"llm stream     : attempting primary provider '{primary_provider}'")
 
         done_text: Optional[str] = None
         done_model: Any = None
@@ -444,6 +461,9 @@ class LLMService:
                 primary_failed = True
 
         if primary_failed or done_text is None:
+            flow.note(
+                f"primary provider '{primary_provider}' failed -> switching to fallback '{fallback_provider}'"
+            )
             logger.warning(
                 f"[LLMService] Primary provider '{primary_provider}' failed. Switching to Fallback Provider: '{fallback_provider}'"
             )
@@ -466,6 +486,10 @@ class LLMService:
                     fb_err = ev.get("error")
 
             if fb_text is None:
+                flow.note(
+                    f"both providers failed: primary={primary_provider}, fallback={fallback_provider}",
+                    level=logging.ERROR,
+                )
                 logger.error(
                     f"[LLMService] Both Primary ({primary_provider}) and Fallback ({fallback_provider}) failed! Error: {fb_err}",
                     exc_info=True,
@@ -523,14 +547,15 @@ class LLMService:
             response_mode=response_mode,
         )
 
-        logger.info(
-            f"[LLMService] Attempting generation with Primary Provider: '{primary_provider}'"
-        )
+        flow.line(f"llm call       : attempting primary provider '{primary_provider}'")
         success, full_generated_text, current_llm_model, last_exception = (
             await self._try_generate_with_provider(primary_provider, messages)
         )
 
         if not success:
+            flow.note(
+                f"primary provider '{primary_provider}' failed -> switching to fallback '{fallback_provider}'"
+            )
             logger.warning(
                 f"[LLMService] Primary provider '{primary_provider}' failed. Switching to Fallback Provider: '{fallback_provider}'"
             )
@@ -545,6 +570,10 @@ class LLMService:
                 current_llm_model = fb_model
                 success = True
             else:
+                flow.note(
+                    f"both providers failed: primary={primary_provider}, fallback={fallback_provider}",
+                    level=logging.ERROR,
+                )
                 logger.error(
                     f"[LLMService] Both Primary ({primary_provider}) and Fallback ({fallback_provider}) failed! Error: {fb_exception}",
                     exc_info=True,

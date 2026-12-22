@@ -126,6 +126,7 @@ class Settings(BaseSettings):
 
     # ── GROQ ──────────────────────────────────────────────────────────────────
     GROQ_API_KEY: str = os.getenv("GROQ_API_KEY", "")
+    GROQ_API_KEYS: str = os.getenv("GROQ_API_KEYS", "")
     GROQ_MODEL_NAME: str = os.getenv("GROQ_MODEL_NAME", "qwen/qwen3.8-27b")
     FALLBACK_MODEL_NAME: str = os.getenv("FALLBACK_MODEL_NAME", "qwen/qwen3.8-27b")
 
@@ -152,8 +153,17 @@ class Settings(BaseSettings):
     # Child-window retrieval tuning (Phase 2)
     CHILD_WINDOW_TOP_N: int = Field(6)
     CHILD_WINDOW_CANDIDATES: int = Field(24)
-    CHILD_WINDOW_NEIGHBORS: int = Field(1)
     CHILD_WINDOW_SCORE_RATIO: float = Field(0.7)
+
+    # Semantic Expansion Agent: the agent always decides keep/drop/prev/next/both.
+    # No automatic (deterministic) neighbor expansion is performed.
+    EXPANSION_AGENT_PROVIDER: str = os.getenv("EXPANSION_AGENT_PROVIDER", "groq").lower()
+    MAX_EXPANSION_STEPS: int = Field(4)
+    EXPANSION_AGENT_TIMEOUT_SECONDS: float = Field(10.0)
+    EXPANSION_AGENT_TOTAL_TIMEOUT_SECONDS: float = Field(8.0)
+
+    # Logging format: "pretty" (clear terminal trace, default) | "json" (log aggregation)
+    LOG_FORMAT: str = os.getenv("LOG_FORMAT", "pretty").lower()
 
     # Phase 6: external fatwa tools (IslamWeb, IslamQA, Ibn Baz, Ibn Uthaymeen).
     # Disabled by default; enable explicitly with ENABLE_FATWA_MCP=true.
