@@ -118,23 +118,25 @@ def resolve_collection(category: str, title: str = "") -> str:
 
 def resolve_main_category(sub_category: str = "", title: str = "") -> str:
     text = f"{sub_category} {title}".strip().lower()
-    if any(k in text for k in ["فقه", "حنبلي", "شافعي", "مالكي", "حنفي", "فرائض", "قضاء", "أصول الفقه", "قواعد فقهية", "فتاوى", "مسائل"]):
+    if any(k in text for k in ["فقه", "حنبلي", "حنابلي", "شافعي", "مالكي", "حنفي", "فرائض", "قضاء", "أصول الفقه", "اصول الفقه", "قواعد فقهية", "فتاوى", "مسائل"]):
         return "الفقه"
     elif any(k in text for k in ["سنة", "حديث", "تخريج", "علل", "أطراف", "مصطلح الحديث"]):
-        return "الحديث وعلومه"
+        return "الحديث"
     elif any(k in text for k in ["عقيدة", "توحيد", "فرق", "ردود", "ملل", "نحل", "أصول الدين"]):
         return "العقيدة"
-    elif any(k in text for k in ["تفسير", "قرآن", "تجويد", "قراءات"]):
-        return "القرآن وعلومه"
+    elif any(k in text for k in ["تفسير"]):
+        return "التفسير"
+    elif any(k in text for k in ["قرآن", "تجويد", "قراءات", "علوم القرآن"]):
+        return "علوم القرآن"
     elif any(k in text for k in ["سيرة", "شمائل", "مغازي"]):
-        return "السيرة والشمائل"
+        return "السيرة"
     elif any(k in text for k in ["تاريخ", "تراجم", "طبقات", "أنساب", "بلدان", "رحلات"]):
-        return "التاريخ والتراجم"
+        return "التاريخ"
     elif any(k in text for k in ["نحو", "صرف", "معاجم", "لغة", "بلاغة", "أدب", "شعر", "عروض"]):
-        return "اللغة العربية"
+        return "علوم اللغة"
     elif any(k in text for k in ["رقائق", "زهد", "أذكار", "آداب", "أدعية"]):
         return "الرقائق والآداب"
-    return "الفقه"
+    return sub_category.strip() or "الفقه"
 
 
 # ==============================================================================

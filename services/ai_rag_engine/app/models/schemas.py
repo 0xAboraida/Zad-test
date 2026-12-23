@@ -70,7 +70,7 @@ class CitationDict(BaseModel):
     """Final citation structure.
 
     v2 additive fields (all optional, backward compatible):
-    book_id, start_page, end_page, snippet, chunk_id, parent_id, engine, source_type.
+    book_id, start_page, end_page, snippet, full_text, chunk_id, parent_id, engine, source_type.
     """
     book_title: Optional[str] = None
     madhhab: Optional[str] = None
@@ -86,6 +86,7 @@ class CitationDict(BaseModel):
     start_page: Optional[int] = None
     end_page: Optional[int] = None
     snippet: Optional[str] = None
+    full_text: Optional[str] = None
     chunk_id: Optional[str] = None
     parent_id: Optional[str] = None
     engine: Optional[str] = None

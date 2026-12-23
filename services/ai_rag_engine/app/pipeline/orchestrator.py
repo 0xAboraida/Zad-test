@@ -473,8 +473,8 @@ class PipelineOrchestrator:
             logger.warning(
                 f"{ORCH_TAG} Invalid retrieval_mode '{requested}'. Falling back to runtime mode."
             )
-        runtime_mode = str(engine_manager.get_retrieval_mode() or "parent").strip().lower()
-        return runtime_mode if runtime_mode in VALID_RETRIEVAL_MODES else "parent"
+        runtime_mode = str(engine_manager.get_retrieval_mode() or "child_windows").strip().lower()
+        return runtime_mode if runtime_mode in VALID_RETRIEVAL_MODES else "child_windows"
 
     @staticmethod
     def _resolve_source_scope_collection(source_scope: Optional[str]) -> Optional[str]:
@@ -569,6 +569,20 @@ class PipelineOrchestrator:
 
         if active_mode == "mongo":
             flow.line("route          : MONGO HYBRID")
+            parents = await self.retrieval_service.retrieve_multi(
+                queries=search_queries,
+                domain=domain,
+                madhhab=global_madhhab,
+                custom_filters=None,
+                multi_filters=multi_filters,
+            )
+            return parents, "mongo", "parent"
+
+        if active_mode == "auto" and resolved_retrieval_mode == "parent":
+            # Old system: Mongo child search + parent fetch (no Turath legacy
+            # collections). Explicit preferred_engine='turath' still reaches the
+            # legacy Turath parent path when requested for comparison.
+            flow.line("route          : LEGACY SYSTEM (Mongo + parent)")
             parents = await self.retrieval_service.retrieve_multi(
                 queries=search_queries,
                 domain=domain,

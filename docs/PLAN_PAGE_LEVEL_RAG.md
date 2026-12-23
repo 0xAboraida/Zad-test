@@ -69,16 +69,20 @@ LLMService → PromptBuilder + CitationsPayloads → answer + citations
 
 نضيف بُعدين مستقلين:
 
-- `engine_mode` (موجود): `auto | turath | mongo`
-- `retrieval_mode` (جديد): `parent | child_windows` — الافتراضي `parent`.
+- `engine_mode` (عبر `RAG_ENGINE_MODE` أو runtime config، الافتراضي `auto`): `auto | turath | mongo`
+- `retrieval_mode` (عبر `RAG_RETRIEVAL_MODE` أو runtime config، الافتراضي `child_windows`): `parent | child_windows`
+- متغيّرات البيئة (`RAG_ENGINE_MODE` / `RAG_RETRIEVAL_MODE`) لها الأولوية عند بدء التشغيل على `engine_runtime_config.json`.
 
-مصفوفة السلوك:
+مصفوفة السلوك الفعلية:
 
-| engine \ retrieval | parent | child_windows |
+| `engine_mode` \ `retrieval_mode` | `parent` (النظام القديم) | `child_windows` (النظام الجديد) |
 |---|---|---|
-| turath | السلوك الحالي | Qdrant children + نوافذ محلية من CDN |
-| mongo | السلوك الحالي | (لاحقاً — Phase 2b اختياري) |
-| auto | Turath ثم Mongo | Turath ثم Mongo بنفس الوضع |
+| `turath` | Turath legacy parent (بدون Mongo) | Turath child windows (مجموعات new-schema فقط: `c1_zad_fiqh`) + توسيع بالـ agent |
+| `mongo` | Mongo + جلب الـ parent | Mongo + جلب الـ parent |
+| `auto` | Mongo + جلب الـ parent (النظام القديم مباشرةً دون خلط مجموعات Turath القديمة) | Turath child windows (مجموعات new-schema فقط) مع fallback تلقائي إلى Mongo عند 0 نتائج أو خطأ |
+
+> **عزل المجموعات:** المجموعات القديمة (`zad_hadith_collection`, `zad_nahwSarf_collection`, `zad_tarikh_collection`) تبقى حصرية للمسار القديم (`parent`) ولا تُستعلم من مسار `child_windows`.
+> **توسيع السياق:** `ChildWindowExpansionAgent` هو صاحب القرار الوحيد للتوسيع (`keep`/`drop`/`prev`/`next`/`both`)، وعند تعذّر جميع المزوّدين يتم التدهور الآمن (`degraded`: الإبقاء على الـ center chunks بدون توسيع حتمي).
 
 ### 2.2 عقد الـ Citation (v2 — إضافي)
 

@@ -46,7 +46,9 @@ class TurathCollectionRegistry:
     }
 
     # Maps the Arabic domain labels emitted by the retrieval planner to the
-    # actual Qdrant collection dedicated to that domain.
+    # actual Qdrant collection dedicated to that domain (legacy parent mode).
+    # These include the old-system collections, which are only queried when the
+    # explicit legacy "parent" retrieval mode is active.
     DOMAIN_COLLECTION_MAP: Dict[str, str] = {
         "فقه": "c1_zad_fiqh",
         "الفقه": "c1_zad_fiqh",
@@ -70,6 +72,26 @@ class TurathCollectionRegistry:
         "tarikh": "zad_tarikh_collection",
     }
 
+    # New child-window system taxonomy. Only collections actually ingested with
+    # the new payload schema (metadata.category = main domain, metadata.sub_category
+    # = internal classification) belong here. Old-system collections are never
+    # queried from the new retrieval path.
+    NEW_SYSTEM_COLLECTIONS: tuple = ("c1_zad_fiqh",)
+
+    NEW_SYSTEM_DOMAIN_COLLECTIONS: Dict[str, str] = {
+        "فقه": "c1_zad_fiqh",
+        "الفقه": "c1_zad_fiqh",
+        "الفقه الحنبلي": "c1_zad_fiqh",
+        "أصول الفقه": "c1_zad_fiqh",
+        "اصول الفقه": "c1_zad_fiqh",
+        "fiqh": "c1_zad_fiqh",
+        "fiqh_hanbali": "c1_zad_fiqh",
+    }
+
+    @classmethod
+    def is_new_system_collection(cls, name: Optional[str]) -> bool:
+        return str(name or "") in cls.NEW_SYSTEM_COLLECTIONS
+
     @classmethod
     def resolve_domain_collection(cls, domain: Optional[str]) -> Optional[str]:
         """Returns the dedicated collection for a planner domain label, if known."""
@@ -77,6 +99,50 @@ class TurathCollectionRegistry:
         if not key:
             return None
         return cls.DOMAIN_COLLECTION_MAP.get(key) or cls.DOMAIN_COLLECTION_MAP.get(key.lower())
+
+    @classmethod
+    def get_new_system_collections(
+        cls,
+        domain: Optional[str] = None,
+        madhhab: Optional[str] = None,
+        active_collections: Optional[List[str]] = None,
+        source_scope: Optional[str] = None,
+    ) -> List[str]:
+        """Resolves collections for the new child-window retrieval path.
+
+        Only new-schema collections are returned. Old-system collections
+        (hadith/nahw/tarikh/...) are never included: they remain exclusive to
+        the legacy ``parent`` retrieval mode. Domains for which no new-schema
+        collection exists yet return an empty list instead of querying old data.
+        """
+        cls._load_meta()
+
+        scope = (source_scope or "").strip().lower()
+        if scope in cls.SALAFI_DAWAH_SCOPE_ALIASES:
+            if cls.is_salafi_dawah_enabled():
+                return [cls.get_salafi_dawah_collection()]
+            logger.warning(
+                "[Registry] source_scope='salafi_dawah' ignored because ENABLE_SALAFI_DAWAH is disabled."
+            )
+
+        if active_collections:
+            only_new = [c for c in active_collections if cls.is_new_system_collection(c)]
+            return only_new
+
+        key = str(domain or "").strip()
+        if not key:
+            return [cls.DEFAULT_COLLECTION]
+        mapped = (
+            cls.NEW_SYSTEM_DOMAIN_COLLECTIONS.get(key)
+            or cls.NEW_SYSTEM_DOMAIN_COLLECTIONS.get(key.lower())
+        )
+        if mapped:
+            return [mapped]
+        logger.info(
+            "[Registry] Domain '%s' has no new-system collection yet; old-system collections are not used in child_windows mode.",
+            domain,
+        )
+        return []
 
     # Keyword patterns for category auto-classification
     _CATEGORY_PATTERNS = [
@@ -242,11 +308,11 @@ class TurathCollectionRegistry:
         source_scope: Optional[str] = None,
     ) -> List[str]:
         """
-        Resolves target collections for query execution.
+        Resolves target collections for the legacy parent-mode query execution.
 
-        Routing is domain-first against the real collection names, never against
-        stale registry keys. Domains without a dedicated collection fall back to
-        the default fiqh corpus.
+        Kept for the old system path (explicit ``parent`` retrieval mode) which
+        can query the old collections (hadith/nahw/tarikh). The new
+        child-window path must use ``get_new_system_collections`` instead.
         """
         cls._load_meta()
 

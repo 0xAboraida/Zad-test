@@ -52,6 +52,14 @@ def _build_snippet(parent: RetrievedParent, metadata: Dict[str, Any]) -> str:
     return cut.rstrip() + "…"
 
 
+def _build_full_text(parent: RetrievedParent, metadata: Dict[str, Any]) -> str:
+    """Builds the full citation text shown when the user expands a citation."""
+    text = (parent.original_content or parent.content or "").strip()
+    if text:
+        return text
+    return str(metadata.get("snippet") or "").strip()
+
+
 def prepare_citations_payloads(parents: List[RetrievedParent]) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
     """
     Extracts citation metadata and context payload from the retrieved parent chunks.
@@ -111,6 +119,7 @@ def prepare_citations_payloads(parents: List[RetrievedParent]) -> Tuple[Dict[str
             "start_page": start_page,
             "end_page": end_page,
             "snippet": _build_snippet(parent, m) or None,
+            "full_text": _build_full_text(parent, m) or None,
             "chunk_id": m.get("chunk_id") or (triggered_by[0] if triggered_by else None),
             "parent_id": getattr(parent, "parent_id", None),
             "engine": m.get("engine"),

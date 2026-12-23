@@ -25,6 +25,11 @@ VALID_MODES = ["auto", "turath", "mongo"]
 VALID_RETRIEVAL_MODES = ["parent", "child_windows"]
 
 
+def _default_engine_mode() -> str:
+    raw = os.getenv("RAG_ENGINE_MODE", "").strip().lower()
+    return raw if raw in VALID_MODES else DEFAULT_MODE
+
+
 def _default_retrieval_mode() -> str:
     # Explicit container env is the rollback-safe startup source of truth.
     env_mode = os.getenv("RAG_RETRIEVAL_MODE")
@@ -34,11 +39,11 @@ def _default_retrieval_mode() -> str:
         raw = ""
     try:
         from .settings import settings
-        raw = raw or str(settings.RAG_RETRIEVAL_MODE or "parent")
+        raw = raw or str(settings.RAG_RETRIEVAL_MODE or "")
     except Exception:
-        raw = raw or "parent"
+        raw = raw or ""
     raw = raw.strip().lower()
-    return raw if raw in VALID_RETRIEVAL_MODES else "parent"
+    return raw if raw in VALID_RETRIEVAL_MODES else "child_windows"
 
 
 class EngineRuntimeManager:
@@ -46,16 +51,18 @@ class EngineRuntimeManager:
         self._mode, self._use_reranker, self._retrieval_mode = self._load_config()
 
     def _load_config(self) -> tuple[str, bool, str]:
-        mode = DEFAULT_MODE
+        mode = _default_engine_mode()
         use_reranker = False
         retrieval_mode = _default_retrieval_mode()
+        env_engine_mode = os.getenv("RAG_ENGINE_MODE", "").strip().lower()
         try:
             if CONFIG_FILE.exists():
                 with open(CONFIG_FILE, "r", encoding="utf-8") as f:
                     data = json.load(f)
-                    m = data.get("engine_mode", DEFAULT_MODE)
-                    if m in VALID_MODES:
-                        mode = m
+                    if env_engine_mode not in VALID_MODES:
+                        m = data.get("engine_mode", DEFAULT_MODE)
+                        if m in VALID_MODES:
+                            mode = m
                     use_reranker = bool(data.get("use_reranker", False))
                     # Keep admin runtime changes when no explicit container
                     # override exists. HF Space env can always select a safe
@@ -106,9 +113,9 @@ class EngineRuntimeManager:
 
     def _get_retrieval_mode_description(self, mode: str) -> str:
         if mode == "child_windows":
-            return "استرجاع النوافذ الفرعية (أفضل القطع + السياق المحلي) مع صفحات دقيقة للاستشهاد"
+            return "النظام الجديد: استرجاع النوافذ الفرعية من مجموعات new-schema مع توسيع الـ agent"
         if mode == "parent":
-            return "استرجاع الأبواب الكاملة (السلوك الافتراضي الحالي)"
+            return "النظام القديم: جلب الأبواب الكاملة (Mongo + parent) مع المجموعات القديمة في المسار القديم"
         return ""
 
     def set_mode(self, mode: str) -> Dict[str, Any]:

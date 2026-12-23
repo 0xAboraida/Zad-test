@@ -23,6 +23,33 @@ _TURATH_HEADERS = {
     "Referer": "https://app.turath.io/",
 }
 
+# Canonical main-domain labels stored in metadata.category for the new
+# child-window collections. The raw Turath category belongs in
+# metadata.sub_category (e.g. category="الفقه", sub_category="الفقه الحنبلي").
+_MAIN_CATEGORY_RULES = (
+    (("فقه", "حنبلي", "حنابلي", "شافعي", "مالكي", "حنفي", "فرائض", "قضاء",
+      "أصول الفقه", "اصول الفقه", "قواعد فقهية", "فتاوى", "مسائل"), "الفقه"),
+    (("سنة", "حديث", "تخريج", "علل", "أطراف", "مصطلح الحديث"), "الحديث"),
+    (("عقيدة", "توحيد", "فرق", "ردود", "ملل", "نحل", "أصول الدين"), "العقيدة"),
+    (("تفسير",), "التفسير"),
+    (("قرآن", "تجويد", "قراءات", "علوم القرآن"), "علوم القرآن"),
+    (("سيرة", "شمائل", "مغازي"), "السيرة"),
+    (("تاريخ", "تراجم", "طبقات", "أنساب", "بلدان", "رحلات"), "التاريخ"),
+    (("نحو", "صرف", "معاجم", "لغة", "بلاغة", "أدب", "شعر", "عروض"), "علوم اللغة"),
+    (("رقائق", "زهد", "أذكار", "آداب", "أدعية"), "الرقائق والآداب"),
+)
+
+
+def resolve_main_category(sub_category: str = "", title: str = "") -> str:
+    """Maps the raw Turath sub-category to the canonical main domain label."""
+    text = f"{sub_category or ''} {title or ''}".strip().lower()
+    if not text:
+        return "الفقه"
+    for keywords, main_label in _MAIN_CATEGORY_RULES:
+        if any(keyword in text for keyword in keywords):
+            return main_label
+    return sub_category.strip() or "الفقه"
+
 
 class TurathCDNFetcher:
     """
@@ -97,14 +124,15 @@ class TurathCDNFetcher:
                         t_map = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
                         death = d_str.translate(t_map) + "هـ"
 
+                    raw_cat_name = str(meta_obj.get("cat_name", "") or "")
                     book_meta = TurathBookMeta(
                         book_id=book_id,
                         title=meta_obj.get("name", f"Book_{book_id}"),
                         author=author,
                         author_death=death,
-                        category=meta_obj.get("cat_name", ""),
-                        sub_category=meta_obj.get("cat_name", ""),
-                        madhhab="الفقه الحنبلي" if "حنب" in meta_obj.get("cat_name", "") else None,
+                        category=resolve_main_category(raw_cat_name, meta_obj.get("name", "")),
+                        sub_category=raw_cat_name,
+                        madhhab="الفقه الحنبلي" if "حنب" in raw_cat_name else None,
                         total_pages=meta_obj.get("pages_count", 0)
                     )
                     return book_meta, titletree

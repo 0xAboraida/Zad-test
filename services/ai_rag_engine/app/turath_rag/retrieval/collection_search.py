@@ -217,27 +217,40 @@ class TurathCollectionSearcher:
         target_collection: Optional[str] = None,
         source_scope: Optional[str] = None,
     ) -> List[str]:
-        """Resolves the list of collections to query (same rules as fanout)."""
+        """Resolves target collections for the new child-window path.
+
+        Only new-schema collections are eligible. Legacy collections
+        (hadith/nahw/tarikh) stay exclusive to the legacy parent path, so a
+        domain without a new-system collection resolves to an empty list and
+        the orchestrator can fall back to the legacy system instead of mixing
+        payload schemas.
+        """
         if target_collection:
-            return [target_collection]
-
-        if source_scope:
-            scoped = TurathCollectionRegistry.get_collections_for_query(
-                domain=domain,
-                madhhab=madhhab,
-                source_scope=source_scope,
+            if TurathCollectionRegistry.is_new_system_collection(target_collection):
+                return [target_collection]
+            if (
+                TurathCollectionRegistry.is_salafi_dawah_enabled()
+                and target_collection == TurathCollectionRegistry.get_salafi_dawah_collection()
+            ):
+                return [target_collection]
+            logger.warning(
+                "[TurathCollectionSearcher] Ignoring target_collection='%s' in child_windows mode: "
+                "it is not a new-system collection.",
+                target_collection,
             )
-            if scoped and scoped[0] == TurathCollectionRegistry.get_salafi_dawah_collection():
-                return scoped
 
+        collections = TurathCollectionRegistry.get_new_system_collections(
+            domain=domain,
+            madhhab=madhhab,
+            source_scope=source_scope,
+        )
         if target_cluster:
-            all_meta = TurathCollectionRegistry.get_all_collections_meta()
-            return [
-                name for name, meta in all_meta.items()
-                if meta.get("cluster_id") == target_cluster
-            ] or [TurathCollectionRegistry.DEFAULT_COLLECTION]
-
-        return TurathCollectionRegistry.get_collections_for_query(domain, madhhab, source_scope=source_scope)
+            collections = [
+                name
+                for name in collections
+                if TurathCollectionRegistry.get_cluster_for_collection(name) == target_cluster
+            ]
+        return collections
 
     async def search_single_collection(
         self,
