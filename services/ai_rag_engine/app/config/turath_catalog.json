@@ -4,7 +4,7 @@
     "author": "ابن قدامة المقدسي",
     "domain": "فقه",
     "madhhab": "حنبلي",
-    "collection": "c1_zad_fiqh_hanbali_1",
+    "collection": "c1_zad_fiqh",
     "aliases": ["العمدة", "عمدة الفقه لابن قدامة"]
   },
   {
@@ -12,7 +12,7 @@
     "author": "عبد الله بن عبد العزيز البسام",
     "domain": "فقه",
     "madhhab": "حنبلي",
-    "collection": "c1_zad_fiqh_hanbali_1",
+    "collection": "c1_zad_fiqh",
     "aliases": ["وبل الغمامة", "شرح عمدة الفقه للبسام"]
   },
   {
@@ -20,7 +20,7 @@
     "author": "ابن تيمية",
     "domain": "فقه",
     "madhhab": "حنبلي",
-    "collection": "c1_zad_fiqh_hanbali_1",
+    "collection": "c1_zad_fiqh",
     "aliases": ["شرح عمدة الفقه لابن تيمية", "شرح العمدة لابن تيمية"]
   }
 ]

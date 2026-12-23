@@ -125,7 +125,7 @@ class TurathFanoutRetriever:
                 target_collections = [
                     k for k, v in all_meta.items()
                     if v.get("cluster_id") == target_cluster
-                ] or ["c1_zad_fiqh_hanbali_1"]
+                ] or [TurathCollectionRegistry.DEFAULT_COLLECTION]
                 logs.append(f"🎯 [{(time.time()-t0)*1000:.1f}ms] تصفية المجموعات حسب الكلاستر ({target_cluster}): {target_collections}")
             else:
                 target_collections = TurathCollectionRegistry.get_collections_for_query(domain, madhhab)
@@ -293,7 +293,7 @@ class TurathFanoutRetriever:
                 target_collections = [
                     k for k, v in all_meta.items()
                     if v.get("cluster_id") == target_cluster
-                ] or ["c1_zad_fiqh_hanbali_1"]
+                ] or [TurathCollectionRegistry.DEFAULT_COLLECTION]
                 yield {"event": "log", "data": f"🎯 [{(time.time()-t0)*1000:.1f}ms] تصفية المجموعات حسب الكلاستر ({target_cluster}): {target_collections}"}
             else:
                 target_collections = TurathCollectionRegistry.get_collections_for_query(domain, madhhab)

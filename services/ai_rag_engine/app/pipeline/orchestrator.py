@@ -115,9 +115,11 @@ class PipelineOrchestrator:
             direction = meta.get("expansion_direction") or "-"
             steps = meta.get("expansion_steps")
             expand_txt = f"{direction}:{steps}" if steps not in (None, 0) else str(direction)
+            reason = " ".join(str(meta.get("expansion_reason") or "").split())[:140]
             source_type = meta.get("source_type") or "book"
             flow.line(
                 f"source #{index:<2} : [{source_type}] {book} | {label} | pages={pages_txt} | expand={expand_txt}"
+                + (f" | سبب التوسيع: {reason}" if reason else "")
             )
 
     @staticmethod

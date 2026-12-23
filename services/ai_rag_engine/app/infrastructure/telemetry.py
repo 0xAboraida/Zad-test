@@ -373,7 +373,7 @@ class TelemetryManager:
                 }
             t0 = time.time()
             try:
-                client = AsyncQdrantClient(url=url, api_key=key or None, timeout=6.0)
+                client = AsyncQdrantClient(url=url, api_key=key or None, timeout=6.0, check_compatibility=False)
                 cols = await client.get_collections()
                 latency = round((time.time() - t0) * 1000, 1)
                 await client.close()

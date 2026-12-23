@@ -24,25 +24,63 @@ class TurathCollectionRegistry:
     Turath catalog categories/madhahib, custom user collections, and Qdrant clusters.
     """
 
-    # Primary collection names partitioned inside the cluster
+    # Default collection used when no domain-specific collection is registered.
+    DEFAULT_COLLECTION = "c1_zad_fiqh"
+
+    # Primary collection names partitioned inside the Qdrant cluster.
+    # Only names that actually exist in the production Qdrant cluster are used;
+    # domains without a dedicated collection fall back to the default fiqh corpus.
     COLLECTIONS: Dict[IslamicScience, str] = {
-        IslamicScience.FIQH_HANBALI: "c1_zad_fiqh_hanbali_1",
-        IslamicScience.FIQH_SHAFII:  "zad_turath_fiqh_shafii",
-        IslamicScience.FIQH_MALIKI:  "zad_turath_fiqh_maliki",
-        IslamicScience.FIQH_HANAFI:  "zad_turath_fiqh_hanafi",
-        IslamicScience.FIQH_AAM:     "zad_turath_fiqh_aam",
-        IslamicScience.AQEEDAH:      "zad_turath_aqeedah",
-        IslamicScience.TAFSEER:      "zad_turath_tafseer",
-        IslamicScience.HADITH:       "zad_turath_hadith",
-        IslamicScience.SEERAH:       "zad_turath_seerah",
-        IslamicScience.TARIKH:       "zad_turath_tarikh",
-        IslamicScience.LUGHA:        "zad_turath_lugha",
-        IslamicScience.GENERAL:      "c1_zad_fiqh_hanbali_1"
+        IslamicScience.FIQH_HANBALI: "c1_zad_fiqh",
+        IslamicScience.FIQH_SHAFII:  "c1_zad_fiqh",
+        IslamicScience.FIQH_MALIKI:  "c1_zad_fiqh",
+        IslamicScience.FIQH_HANAFI:  "c1_zad_fiqh",
+        IslamicScience.FIQH_AAM:     "c1_zad_fiqh",
+        IslamicScience.AQEEDAH:      "c1_zad_fiqh",
+        IslamicScience.TAFSEER:      "c1_zad_fiqh",
+        IslamicScience.HADITH:       "zad_hadith_collection",
+        IslamicScience.SEERAH:       "c1_zad_fiqh",
+        IslamicScience.TARIKH:       "zad_tarikh_collection",
+        IslamicScience.LUGHA:        "zad_nahwSarf_collection",
+        IslamicScience.GENERAL:      "c1_zad_fiqh"
     }
+
+    # Maps the Arabic domain labels emitted by the retrieval planner to the
+    # actual Qdrant collection dedicated to that domain.
+    DOMAIN_COLLECTION_MAP: Dict[str, str] = {
+        "فقه": "c1_zad_fiqh",
+        "الفقه": "c1_zad_fiqh",
+        "الفقه الحنبلي": "c1_zad_fiqh",
+        "أصول الفقه": "c1_zad_fiqh",
+        "اصول الفقه": "c1_zad_fiqh",
+        "fiqh": "c1_zad_fiqh",
+        "الحديث": "zad_hadith_collection",
+        "حديث": "zad_hadith_collection",
+        "علوم الحديث": "zad_hadith_collection",
+        "hadith": "zad_hadith_collection",
+        "علوم اللغة": "zad_nahwSarf_collection",
+        "النحو والصرف": "zad_nahwSarf_collection",
+        "النحو": "zad_nahwSarf_collection",
+        "الصرف": "zad_nahwSarf_collection",
+        "اللغة": "zad_nahwSarf_collection",
+        "اللغة العربية": "zad_nahwSarf_collection",
+        "lugha": "zad_nahwSarf_collection",
+        "التاريخ": "zad_tarikh_collection",
+        "تاريخ": "zad_tarikh_collection",
+        "tarikh": "zad_tarikh_collection",
+    }
+
+    @classmethod
+    def resolve_domain_collection(cls, domain: Optional[str]) -> Optional[str]:
+        """Returns the dedicated collection for a planner domain label, if known."""
+        key = str(domain or "").strip()
+        if not key:
+            return None
+        return cls.DOMAIN_COLLECTION_MAP.get(key) or cls.DOMAIN_COLLECTION_MAP.get(key.lower())
 
     # Keyword patterns for category auto-classification
     _CATEGORY_PATTERNS = [
-        (r"حنبلي|الحنابلة|أحمد بن حنبل", IslamicScience.FIQH_HANBALI),
+        (r"حنبلي|حنابلي|الحنابلة|أحمد بن حنبل", IslamicScience.FIQH_HANBALI),
         (r"شافعي|الشافعية|الشافعي", IslamicScience.FIQH_SHAFII),
         (r"مالكي|المالكية|مالك", IslamicScience.FIQH_MALIKI),
         (r"حنفي|الحنفية|أبي حنيفة|أبو حنيفة", IslamicScience.FIQH_HANAFI),
@@ -56,20 +94,11 @@ class TurathCollectionRegistry:
     ]
 
     _cluster_assignments: Dict[str, str] = {
-        "c1_zad_fiqh_hanbali_1": "cluster_1",
-        "zad_turath_fiqh_hanbali": "cluster_1",
-        "zad_turath_fiqh_hanafi":  "cluster_1",
-        "zad_turath_fiqh_aam":     "cluster_1",
-        "zad_turath_aqeedah":      "cluster_1",
-        "zad_turath_general":      "cluster_1",
-
-        "zad_turath_fiqh_shafii":  "cluster_2",
-        "zad_turath_fiqh_maliki":  "cluster_2",
-        "zad_turath_tafseer":      "cluster_2",
-        "zad_turath_hadith":       "cluster_2",
-        "zad_turath_seerah":       "cluster_2",
-        "zad_turath_tarikh":       "cluster_2",
-        "zad_turath_lugha":        "cluster_2"
+        "c1_zad_fiqh":               "cluster_1",
+        "zad_hadith_collection":     "cluster_1",
+        "zad_nahwSarf_collection":   "cluster_1",
+        "zad_tarikh_collection":     "cluster_1",
+        "zad_turath_general":        "cluster_1",
     }
 
     _meta_store: Dict[str, Dict[str, Any]] = {}
@@ -131,12 +160,12 @@ class TurathCollectionRegistry:
                 cls._meta_store = {}
         else:
             cls._meta_store = {
-                "c1_zad_fiqh_hanbali_1": {
-                    "name": "c1_zad_fiqh_hanbali_1",
+                "c1_zad_fiqh": {
+                    "name": "c1_zad_fiqh",
                     "arabic_name": "الفقه الحنبلي",
                     "cluster_id": "cluster_1",
                     "icon": "⚖️",
-                    "description": "موسوعات وكتب الفقه الحنبلي المعتمدة (المغني لابن قدامة، الروض المربع، وغيرها)"
+                    "description": "كتب الفقه الحنبلي المسترجعة من التراث",
                 }
             }
             cls._save_meta()
@@ -192,16 +221,17 @@ class TurathCollectionRegistry:
     ) -> str:
         """Determines target Qdrant collection name for a Turath book."""
         cls._load_meta()
-        # Default active collection
-        if "c1_zad_fiqh_hanbali_1" in cls._meta_store:
-            return "c1_zad_fiqh_hanbali_1"
+        haystack = " ".join(str(part or "") for part in (category, madhhab, title))
+        for pattern, science in cls._CATEGORY_PATTERNS:
+            if haystack and re.search(pattern, haystack):
+                return cls.COLLECTIONS.get(science, cls.DEFAULT_COLLECTION)
 
         if madhhab:
             m_clean = madhhab.strip().lower()
-            if "حنبلي" in m_clean or "hanbali" in m_clean:
-                return "c1_zad_fiqh_hanbali_1"
+            if any(k in m_clean for k in ("حنبلي", "حنابلي", "الحنابلة", "hanbali")):
+                return "c1_zad_fiqh"
 
-        return cls.COLLECTIONS[IslamicScience.GENERAL]
+        return cls.DEFAULT_COLLECTION
 
     @classmethod
     def get_collections_for_query(
@@ -213,7 +243,10 @@ class TurathCollectionRegistry:
     ) -> List[str]:
         """
         Resolves target collections for query execution.
-        Prioritizes existing active collections with indexed vectors.
+
+        Routing is domain-first against the real collection names, never against
+        stale registry keys. Domains without a dedicated collection fall back to
+        the default fiqh corpus.
         """
         cls._load_meta()
 
@@ -230,19 +263,24 @@ class TurathCollectionRegistry:
         if active_collections:
             return active_collections
 
-        # Check registered meta store collections (exclude the opt-in Salafi collection
-        # so it is only queried when explicitly selected via source_scope).
-        salafi_collection = cls.get_salafi_dawah_collection()
-        available = [c for c in cls._meta_store.keys() if c != salafi_collection]
-        if available:
-            if madhhab:
-                m = madhhab.strip().lower()
-                matched = [c for c in available if "hanbali" in c.lower() or "حنبلي" in m]
-                if matched:
-                    return matched
-            return available
+        dedicated = cls.resolve_domain_collection(domain)
+        if dedicated:
+            return [dedicated]
 
-        return ["c1_zad_fiqh_hanbali_1"]
+        # Backward-compatible madhhab routing for fiqh queries without a domain label.
+        if madhhab:
+            m_clean = str(madhhab).strip().lower()
+            if any(k in m_clean for k in ("حنبلي", "حنابلي", "الحنابلة", "hanbali")):
+                return ["c1_zad_fiqh"]
+
+        # No dedicated collection: use the default corpus so retrieval still works.
+        if domain:
+            logger.debug(
+                "[Registry] No dedicated collection for domain '%s'; falling back to '%s'.",
+                domain,
+                cls.DEFAULT_COLLECTION,
+            )
+        return [cls.DEFAULT_COLLECTION]
 
     @classmethod
     def list_all_collections(cls) -> List[str]:

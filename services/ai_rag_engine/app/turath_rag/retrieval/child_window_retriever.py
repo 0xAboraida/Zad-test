@@ -376,30 +376,44 @@ class TurathChildWindowRetriever:
             )
 
             next_frontier: List[tuple[Dict[str, Any], str]] = []
+            round_fetched = 0
+            round_new = 0
+            round_already_known = 0
+            round_no_chunks: List[str] = []
             for (chunk_item, owner_id, direction, _), res in zip(expand_targets, round_results):
+                target_id = str(chunk_item.get("chunk_id") or "")
                 if isinstance(res, Exception) or not isinstance(res, dict):
                     logger.warning(
                         "[TurathChildWindowRetriever] Expansion failed for %s: %s",
                         chunk_item.get("chunk_id"),
                         res,
                     )
+                    round_no_chunks.append(f"{target_id}:error")
                     continue
                 fetched_chunks = res.get("chunks") or []
+                round_fetched += len(fetched_chunks)
                 if not fetched_chunks:
                     # CDN fallback (no individual chunk dicts): keep text only on round 1.
                     if round_num == 1 and res.get("source") == "cdn":
                         expansions_by_id[owner_id] = res
+                    round_no_chunks.append(
+                        f"{target_id}:{direction}{'-cdn' if res.get('source') == 'cdn' else '-no-siblings'}"
+                    )
                     continue
 
                 new_edges: List[Dict[str, Any]] = []
                 for fc in fetched_chunks:
                     fc_id = str(fc.get("chunk_id") or "")
                     if not fc_id or fc_id in known_chunk_ids:
+                        round_already_known += 1
                         continue
                     known_chunk_ids.add(fc_id)
                     owned_chunks.setdefault(owner_id, []).append(fc)
                     new_edges.append(fc)
                     steps_taken_by_id[owner_id] = steps_taken_by_id.get(owner_id, 0) + 1
+                round_new += len(new_edges)
+                if not new_edges:
+                    round_no_chunks.append(f"{target_id}:{direction}-all-known")
 
                 # Boundary-only next round: only inspect the newly fetched outer edges.
                 if new_edges and round_num < max_rounds:
@@ -414,9 +428,26 @@ class TurathChildWindowRetriever:
                             next_frontier.append((new_edges[-1], owner_id))
 
             flow.line(
-                f"exp-agent r{round_num}   : targets={len(expand_targets)} | new edge chunks={len(next_frontier)} "
+                f"exp-agent r{round_num}   : targets={len(expand_targets)} | fetched={round_fetched} "
+                f"| new={round_new} | already-known={round_already_known} "
+                f"| new edge chunks={len(next_frontier)} "
                 f"| owned chunks={sum(len(v) for v in owned_chunks.values())}"
             )
+            if round_num < max_rounds and not next_frontier:
+                detail = ", ".join(round_no_chunks[:6]) or "-"
+                flow.note(
+                    f"round {round_num} produced 0 new edge chunks -> stop expanding "
+                    f"(no unvisited boundary; fetched={round_fetched}, new={round_new}; {detail})"
+                )
+                logger.info(
+                    "[TurathChildWindowRetriever] round=%d stopped: no new edges "
+                    "fetched=%d new=%d already_known=%d targets=%s",
+                    round_num,
+                    round_fetched,
+                    round_new,
+                    round_already_known,
+                    round_no_chunks,
+                )
             frontier = next_frontier
 
         kept_centers = [c for c in selected if str(c.get("chunk_id")) not in dropped_ids]

@@ -293,7 +293,7 @@ class AddCatalogBookRequest(BaseModel):
     author: Optional[str] = "مؤلف معتمد"
     domain: str = "فقه"
     madhhab: Optional[str] = "حنبلي"
-    collection: Optional[str] = "c1_zad_fiqh_hanbali_1"
+    collection: Optional[str] = "c1_zad_fiqh"
     aliases: Optional[List[str]] = None
 
 

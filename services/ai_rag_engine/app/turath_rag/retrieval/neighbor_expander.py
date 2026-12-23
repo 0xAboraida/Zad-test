@@ -104,24 +104,44 @@ class TurathNeighborExpander:
             ]
         )
 
-        result = await qdrant.async_client.scroll(
-            collection_name=collection_name,
-            scroll_filter=scroll_filter,
-            limit=max(5, high - low + 2),
-            with_payload=True,
-            with_vectors=False,
-        )
-        points = result[0] if isinstance(result, tuple) else result
-        chunks: List[Dict[str, Any]] = []
-        for point in points or []:
-            chunk = map_qdrant_point(point, collection_name)
-            idx = self._as_int(chunk.get("child_index"))
-            if idx is not None and low <= idx <= high:
-                chunk["child_index"] = idx
-                chunks.append(chunk)
+        async def _scroll_with_filter(scroll_filter, limit: int) -> List[Dict[str, Any]]:
+            result = await qdrant.async_client.scroll(
+                collection_name=collection_name,
+                scroll_filter=scroll_filter,
+                limit=limit,
+                with_payload=True,
+                with_vectors=False,
+            )
+            points = result[0] if isinstance(result, tuple) else result
+            chunks: List[Dict[str, Any]] = []
+            for point in points or []:
+                chunk = map_qdrant_point(point, collection_name)
+                idx = self._as_int(chunk.get("child_index"))
+                if idx is not None and low <= idx <= high:
+                    chunk["child_index"] = idx
+                    chunks.append(chunk)
+            chunks.sort(key=lambda c: c.get("child_index", 0))
+            return chunks
 
-        chunks.sort(key=lambda c: c.get("child_index", 0))
-        return chunks
+        chunks = await _scroll_with_filter(scroll_filter, max(5, high - low + 2))
+        if chunks:
+            return chunks
+
+        # Compatibility path for collections that store the index only inside
+        # chunk_id (no top-level child_index payload field): scan the parent and
+        # filter locally instead of returning zero neighbors.
+        try:
+            parent_filter = models.Filter(
+                must=[
+                    models.FieldCondition(
+                        key="parent_id",
+                        match=models.MatchValue(value=parent_id),
+                    )
+                ]
+            )
+            return await _scroll_with_filter(parent_filter, max(256, high - low + 2))
+        except Exception:
+            return []
 
     async def _fetch_cdn_window(
         self,

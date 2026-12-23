@@ -105,7 +105,7 @@ class TurathCatalogManager:
             "author": (author or "مؤلف معتمد").strip(),
             "domain": (domain or "فقه").strip(),
             "madhhab": (madhhab or "عام").strip(),
-            "collection": (collection or "c1_zad_fiqh_hanbali_1").strip(),
+            "collection": (collection or "c1_zad_fiqh").strip(),
             "aliases": [a.strip() for a in (aliases or []) if a.strip()],
         }
         self._catalog.append(new_entry)

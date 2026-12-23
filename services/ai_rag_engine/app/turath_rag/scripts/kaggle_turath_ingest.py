@@ -74,18 +74,20 @@ from FlagEmbedding import BGEM3FlagModel
 # 3. COLLECTION TAXONOMY & AUTO-ROUTING
 # ==============================================================================
 COLLECTIONS_MAP = {
-    "fiqh_hanbali": "zad_turath_fiqh_hanbali",
-    "fiqh_shafii": "zad_turath_fiqh_shafii",
-    "fiqh_maliki": "zad_turath_fiqh_maliki",
-    "fiqh_hanafi": "zad_turath_fiqh_hanafi",
-    "fiqh_aam": "zad_turath_fiqh_aam",
-    "aqeedah": "zad_turath_aqeedah",
-    "tafseer": "zad_turath_tafseer",
-    "hadith": "zad_turath_hadith",
-    "seerah": "zad_turath_seerah",
-    "tarikh": "zad_turath_tarikh",
-    "lugha": "zad_turath_lugha",
-    "general": "zad_turath_general"
+    # Only collections that actually exist in the production Qdrant cluster.
+    # Disciplines without a dedicated collection route to the default fiqh corpus.
+    "fiqh_hanbali": "c1_zad_fiqh",
+    "fiqh_shafii": "c1_zad_fiqh",
+    "fiqh_maliki": "c1_zad_fiqh",
+    "fiqh_hanafi": "c1_zad_fiqh",
+    "fiqh_aam": "c1_zad_fiqh",
+    "aqeedah": "c1_zad_fiqh",
+    "tafseer": "c1_zad_fiqh",
+    "hadith": "zad_hadith_collection",
+    "seerah": "c1_zad_fiqh",
+    "tarikh": "zad_tarikh_collection",
+    "lugha": "zad_nahwSarf_collection",
+    "general": "c1_zad_fiqh"
 }
 
 def resolve_collection(category: str, title: str = "") -> str:

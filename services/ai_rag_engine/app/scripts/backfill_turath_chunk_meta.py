@@ -11,7 +11,7 @@ Old code ignores the new fields, so the script is safe to run incrementally.
 
 Usage (from the zad-rag repository root):
     python -m services.ai_rag_engine.app.scripts.backfill_turath_chunk_meta --dry-run
-    python -m services.ai_rag_engine.app.scripts.backfill_turath_chunk_meta --collection c1_zad_fiqh_hanbali_1
+    python -m services.ai_rag_engine.app.scripts.backfill_turath_chunk_meta --collection c1_zad_fiqh
     python -m services.ai_rag_engine.app.scripts.backfill_turath_chunk_meta --book-id 1234 --force
 """
 

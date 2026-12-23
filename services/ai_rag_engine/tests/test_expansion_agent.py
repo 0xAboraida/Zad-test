@@ -114,11 +114,12 @@ class ExpansionAgentAndScoresTests(unittest.TestCase):
                 "fallback_content": "[ص: 10] نص",
             }
             await expander._scroll_neighbors(center, neighbors=2, direction="prev")
-            rng_prev = fake_async.scroll.call_args.kwargs["scroll_filter"].must[1].range
+            rng_prev = fake_async.scroll.call_args_list[0].kwargs["scroll_filter"].must[1].range
             self.assertEqual((rng_prev.gte, rng_prev.lte), (3, 5))
 
+            fake_async.scroll.reset_mock()
             await expander._scroll_neighbors(center, neighbors=2, direction="next")
-            rng_next = fake_async.scroll.call_args.kwargs["scroll_filter"].must[1].range
+            rng_next = fake_async.scroll.call_args_list[0].kwargs["scroll_filter"].must[1].range
             self.assertEqual((rng_next.gte, rng_next.lte), (5, 7))
 
         asyncio.run(_run())

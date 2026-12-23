@@ -1,23 +1,30 @@
 {
-  "c1_zad_fiqh_hanbali_1": {
-    "name": "c1_zad_fiqh_hanbali_1",
+  "c1_zad_fiqh": {
+    "name": "c1_zad_fiqh",
     "arabic_name": "الفقه الحنبلي",
     "cluster_id": "cluster_1",
     "icon": "⚖️",
-    "description": "موسوعات وكتب الفقه الحنبلي المعتمدة (المغني لابن قدامة، الروض المربع، وغيرها)"
+    "description": "كتب الفقه الحنبلي المسترجعة من التراث (العدة شرح العمدة، الروض المربع، عمدة الفقه، وغيرها)"
   },
-  "c1_zad_fiqh_hanbali": {
-    "name": "c1_zad_fiqh_hanbali",
-    "arabic_name": "fiqh_hanbali",
+  "zad_hadith_collection": {
+    "name": "zad_hadith_collection",
+    "arabic_name": "الحديث",
     "cluster_id": "cluster_1",
-    "icon": "Scale",
-    "description": ""
+    "icon": "📜",
+    "description": "كتب الحديث وشروحه والمجاميع الحديثية"
   },
-  "c1_zad_fiqh": {
-    "name": "c1_zad_fiqh",
-    "arabic_name": "fiqh",
+  "zad_nahwSarf_collection": {
+    "name": "zad_nahwSarf_collection",
+    "arabic_name": "النحو والصرف",
     "cluster_id": "cluster_1",
-    "icon": "BookOpen",
-    "description": ""
+    "icon": "📚",
+    "description": "كتب النحو والصرف واللغة العربية"
+  },
+  "zad_tarikh_collection": {
+    "name": "zad_tarikh_collection",
+    "arabic_name": "التاريخ",
+    "cluster_id": "cluster_1",
+    "icon": "🏛️",
+    "description": "كتب التاريخ والتراجم والأنساب"
   }
 }

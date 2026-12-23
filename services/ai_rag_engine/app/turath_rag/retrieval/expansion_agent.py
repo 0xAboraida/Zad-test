@@ -47,7 +47,7 @@ class ChunkExpansionDecision(BaseModel):
     )
     reason: str = Field(
         "",
-        description="Short explanation for the decision.",
+        description="تقييم مختصر للمقطع: صلته بالسؤال، ثم سبب الاختيار (keep/drop/توسيع الاتجاه والعدد).",
     )
 
 
@@ -66,7 +66,7 @@ _EXPANSION_SYSTEM_PROMPT = """أنت مساعد بحث دقيق. مهمتك مر
 - إذا شعرت أن الكلام ناقص أو مقطوع من بعده: direction="next".
 - إذا شعرت أنه مقطوع من الطرفين: direction="both".
 - حدد steps من 1 إلى {max_steps} حسب تقديرك لمقدار النقص (ابدأ بأقل عدد كافٍ).
-- اكتب سبباً مختصراً جداً لكل قرار.
+- لكل مقطع يجب أن تضع reason يشرح تقييمك له: هل هو مرتبط بالسؤال، وهل هو مكتمل أم ناقص، ولماذا اخترت هذا الاتجاه وهذا العدد من الخطوات. اجعل الشرح مختصرًا ومحددًا.
 أعد النتيجة بصيغة JSON مطابقة للـ schema فقط."""
 
 
@@ -338,6 +338,23 @@ class ChildWindowExpansionAgent:
             f"exp-agent r{round_num} : provider={used_provider} | chunks={len(chunks)} "
             f"| needs_expand={needs_expansion} | latency={elapsed_ms:.1f}ms"
         )
+        chunks_by_id = {str(c.get("chunk_id") or ""): c for c in chunks}
+        for chunk in chunks:
+            cid = str(chunk.get("chunk_id") or "")
+            dec = decision_map.get(cid) or {}
+            meta = chunk.get("metadata") or {}
+            book = str(meta.get("book_title") or "?")[:26]
+            pages = (
+                f"{chunk.get('child_start_page') or chunk.get('start_page') or '?'}-"
+                f"{chunk.get('child_end_page') or chunk.get('start_page') or '?'}"
+            )
+            direction = dec.get("direction", "keep")
+            steps = dec.get("steps", 0)
+            reason = " ".join(str(dec.get("reason") or "").split())[:180] or "-"
+            flow.line(
+                f"  r{round_num} {cid[:34]:<34} | {direction}:{steps} | "
+                f"{book} p.{pages} | تقييم: {reason}"
+            )
         logger.info(
             "[ExpansionAgent] round=%d provider=%s chunks=%d needs_expand=%s latency=%.1fms decisions=%s",
             round_num,
@@ -345,7 +362,10 @@ class ChildWindowExpansionAgent:
             len(chunks),
             needs_expansion,
             elapsed_ms,
-            {k: f"{v['direction']}:{v['steps']}" for k, v in decision_map.items()},
+            {
+                k: f"{v['direction']}:{v['steps']} | {v.get('reason', '')}"
+                for k, v in decision_map.items()
+            },
         )
         return decision_map
 
