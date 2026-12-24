@@ -215,22 +215,22 @@ def build_prompt(
         "إضافي خارج الإجابة."
     )
 
-    # Child-window path compatibility: the same base/domain prompt is kept, with
-    # a small addendum explaining that one source may contain multiple pages
-    # marked inline with [ص: N] and that each cited page must be one of the
-    # source's allowed citation pages.
-    is_child_window_context = any(
+    # Window-style context compatibility: the same base/domain prompt is kept,
+    # with a small addendum explaining that one source may contain multiple
+    # pages and that each cited page must be one of the source's allowed pages.
+    is_window_context = any(
         str(((getattr(p, "metadata", None) or {}).get("retrieval_mode") or "")).strip().lower()
-        == "child_windows"
+        in ("child_windows", "hosted_passages")
         or str(((getattr(p, "metadata", None) or {}).get("engine") or "")).strip().lower()
-        == "turath_child_windows"
+        in ("turath_child_windows", "hosted_corpus")
         for p in (parents or [])
     )
-    if is_child_window_context:
+    if is_window_context:
         full_prompt_template += (
-            "\n\n[تعليمات توافق مسار النوافذ النصية — child windows]\n"
+            "\n\n[تعليمات توافق مسار النوافذ النصية — windows]\n"
             "- قد يحتوي المصدر الواحد على نص من عدة صفحات متجاورة من الباب نفسه، "
-            "وأرقام الصفحات محددة داخل النص بعلامات مثل [ص: 245].\n"
+            "وأرقام الصفحات قد تظهر داخل النص بعلامات مثل [ص: 245] أو تكون مدرجة "
+            "في قائمة الصفحات المتاحة للاستشهاد.\n"
             "- عند الاستشهاد، اختر الصفحة أو الصفحات التي ورد فيها النص المقتبس فعلًا "
             "من «صفحات الدليل المتاحة للاستشهاد بهذا المصدر» فقط، ويمكن الجمع بين أكثر "
             "من صفحة لنفس المصدر في العلامة الداخلية نفسها مثل [[cite:1@245,246]].\n"

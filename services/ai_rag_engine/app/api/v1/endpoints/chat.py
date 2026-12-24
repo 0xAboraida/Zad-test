@@ -518,6 +518,7 @@ async def chat_endpoint(
             retrieval_mode=request.retrieval_mode,
             book_id=request.book_id,
             source_scope=request.source_scope,
+            genres=request.genres,
         )
         flow_ok = True
         flow_summary = _flow_response_summary(response_data)
@@ -602,6 +603,7 @@ async def chat_stream_endpoint(
                 retrieval_mode=request.retrieval_mode,
                 book_id=request.book_id,
                 source_scope=request.source_scope,
+                genres=request.genres,
             ):
                 event_name = str(event.get("event", "unknown"))
                 event_counts[event_name] += 1
@@ -716,6 +718,8 @@ async def chunks_endpoint(
             domain=domain_str,
             session_id=request.session_id,
             preferred_engine=request.preferred_engine,
+            retrieval_mode=request.retrieval_mode,
+            genres=request.genres,
         )
         return result
     except UserApiKeyError as uke:

@@ -19,15 +19,24 @@ class ChatRequest(BaseModel):
     )
     preferred_engine: Optional[str] = Field(
         default=None,
-        description="Optional engine override: 'auto', 'turath', or 'mongo'. Defaults to global runtime mode."
+        description="Optional engine override: 'auto', 'turath', 'mongo', or 'hosted_corpus'. Defaults to global runtime mode."
     )
     retrieval_mode: Optional[str] = Field(
         default=None,
-        description="Optional retrieval override: 'parent' (legacy) or 'child_windows'. Defaults to global runtime mode."
+        description="Optional retrieval override: 'parent' (legacy), 'child_windows', or 'hosted_passages'. Defaults to global runtime mode."
     )
     book_id: Optional[int] = Field(
         default=None,
         description="Optional Turath book id filter (used by reading-assistant book scope)."
+    )
+    genres: Optional[List[str]] = Field(
+        default=None,
+        max_length=20,
+        description=(
+            "Optional book-genre slugs (max 20) restricting retrieval on the hosted path. "
+            "Accepted slugs are listed by GET /api/v1/admin/engine/genres. "
+            "Ignored by legacy engines."
+        ),
     )
     source_scope: Optional[str] = Field(
         default=None,
@@ -116,5 +125,5 @@ class ChatResponse(BaseModel):
     paragraphs: Optional[List[CitationParagraph]] = None
     citations: Optional[Dict[str, CitationDict]] = Field(default=None)
     context: Optional[List[dict]] = Field(default=None)
-    engine_used: Optional[str] = Field(default=None, description="The RAG engine that answered the query ('turath', 'mongo', or 'mongo (fallback)')")
-    retrieval_mode_used: Optional[str] = Field(default=None, description="Retrieval path actually used: 'parent' or 'child_windows'")
+    engine_used: Optional[str] = Field(default=None, description="The RAG engine that answered the query ('turath', 'mongo', 'hosted_corpus', or 'mongo (fallback)')")
+    retrieval_mode_used: Optional[str] = Field(default=None, description="Retrieval path actually used: 'parent', 'child_windows', or 'hosted_passages'")

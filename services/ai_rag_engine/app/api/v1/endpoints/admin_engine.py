@@ -3,9 +3,9 @@ admin_engine.py
 ---------------
 API endpoints for managing, toggling, testing, and comparing RAG engines:
 1. GET  /api/v1/admin/engine/status   -> Current active mode, cluster health, and stats.
-2. POST /api/v1/admin/engine/mode     -> Set active mode ('auto', 'turath', 'mongo').
+2. POST /api/v1/admin/engine/mode     -> Set active mode ('auto', 'turath', 'mongo', 'hosted_corpus').
 3. POST /api/v1/admin/engine/test     -> Test a query on a specific engine.
-4. POST /api/v1/admin/engine/compare  -> Run query concurrently on BOTH engines via asyncio.gather and compare results!
+4. POST /api/v1/admin/engine/compare  -> Run query concurrently on the engines via asyncio.gather and compare results!
 """
 
 import time
@@ -25,17 +25,22 @@ router = APIRouter(prefix="/v1/admin/engine", tags=["Admin Engine Control"])
 
 
 class SetModeRequest(BaseModel):
-    mode: str = Field(..., description="Engine mode: 'auto', 'turath', or 'mongo'")
+    mode: str = Field(..., description="Engine mode: 'auto', 'turath', 'mongo', or 'hosted_corpus'")
 
 
 class TestQueryRequest(BaseModel):
     query: str
     domain: Optional[str] = "فقه"
-    engine: Optional[str] = Field("turath", description="'turath' or 'mongo'")
+    engine: Optional[str] = Field("turath", description="'turath', 'mongo', or 'hosted_corpus'")
     response_mode: Optional[str] = "student"
     retrieval_mode: Optional[str] = Field(
         None,
-        description="Optional retrieval mode override: 'parent' or 'child_windows'",
+        description="Optional retrieval mode override: 'parent', 'child_windows', or 'hosted_passages'",
+    )
+    genres: Optional[List[str]] = Field(
+        None,
+        max_length=20,
+        description="Optional book-genre slugs (hosted path only). See GET /genres.",
     )
 
 
@@ -44,6 +49,7 @@ class CompareQueryRequest(BaseModel):
     domain: Optional[str] = "فقه"
     response_mode: Optional[str] = "student"
     retrieval_mode: Optional[str] = None
+    genres: Optional[List[str]] = Field(None, max_length=20)
 
 
 class SetRerankerRequest(BaseModel):
@@ -51,13 +57,27 @@ class SetRerankerRequest(BaseModel):
 
 
 class SetRetrievalModeRequest(BaseModel):
-    mode: str = Field(..., description="Retrieval mode: 'parent' or 'child_windows'")
+    mode: str = Field(..., description="Retrieval mode: 'parent', 'child_windows', or 'hosted_passages'")
+
+
+@router.get("/genres")
+async def get_book_genres():
+    """Lists the canonical book-genre filter options for the hosted path."""
+    from services.ai_rag_engine.app.integrations.hosted_corpus import list_book_genres
+
+    genres = list_book_genres()
+    return {"status": "success", "count": len(genres), "genres": genres}
 
 
 @router.get("/status")
 async def get_engine_status():
     """Returns the runtime engine mode and health metrics for both Mongo and Turath."""
     status_info = engine_manager.get_status()
+    from services.ai_rag_engine.app.integrations.hosted_corpus import (
+        get_hosted_corpus_status,
+    )
+
+    hosted_status = get_hosted_corpus_status()
 
     # Turath Clusters stats
     cluster_reg = TurathClusterRegistry()
@@ -89,7 +109,11 @@ async def get_engine_status():
             "is_active_in_current_mode": status_info["is_mongo_active"],
             "warmed_up": mongo_warmed,
             "active_clients": mongo_active_clients
-        }
+        },
+        "hosted_corpus": {
+            **hosted_status,
+            "is_active_in_current_mode": status_info.get("is_hosted_corpus_active", False),
+        },
     }
 
 
@@ -141,8 +165,11 @@ async def test_single_engine(req: TestQueryRequest):
     from services.ai_rag_engine.app.pipeline.orchestrator import orchestrator
 
     target_engine = req.engine.lower().strip()
-    if target_engine not in ["turath", "mongo"]:
-        raise HTTPException(status_code=400, detail="engine must be either 'turath' or 'mongo'")
+    if target_engine not in ["turath", "mongo", "hosted_corpus"]:
+        raise HTTPException(
+            status_code=400,
+            detail="engine must be one of 'turath', 'mongo', or 'hosted_corpus'",
+        )
 
     t0 = time.time()
     try:
@@ -153,6 +180,7 @@ async def test_single_engine(req: TestQueryRequest):
             response_mode=req.response_mode or "student",
             preferred_engine=target_engine,
             retrieval_mode=req.retrieval_mode,
+            genres=req.genres,
         )
         latency_ms = round((time.time() - t0) * 1000, 1)
 
@@ -202,6 +230,7 @@ async def compare_both_engines(req: CompareQueryRequest):
                 response_mode=response_mode,
                 preferred_engine="turath",
                 retrieval_mode=req.retrieval_mode,
+                genres=req.genres,
             )
             return {
                 "status": "success",
@@ -231,6 +260,7 @@ async def compare_both_engines(req: CompareQueryRequest):
                 response_mode=response_mode,
                 preferred_engine="mongo",
                 retrieval_mode="parent",
+                genres=req.genres,
             )
             return {
                 "status": "success",
@@ -250,10 +280,52 @@ async def compare_both_engines(req: CompareQueryRequest):
                 "error": str(e)
             }
 
+    async def run_hosted_corpus():
+        from services.ai_rag_engine.app.integrations.hosted_corpus import (
+            get_hosted_corpus_status,
+        )
+
+        if not get_hosted_corpus_status().get("available"):
+            return {
+                "status": "disabled",
+                "engine": "hosted_corpus",
+                "latency_ms": 0.0,
+                "error": "Hosted corpus is disabled or not configured",
+            }
+        t0 = time.time()
+        try:
+            res = await orchestrator.generate_chat_response(
+                query=req.query,
+                domain=domain,
+                session_id=None,
+                response_mode=response_mode,
+                preferred_engine="hosted_corpus",
+                retrieval_mode="hosted_passages",
+                genres=req.genres,
+            )
+            return {
+                "status": "success",
+                "engine": "hosted_corpus",
+                "latency_ms": round((time.time() - t0) * 1000, 1),
+                "answer": res.get("answer", ""),
+                "citations": res.get("citations", {}),
+                "engine_used": res.get("engine_used", "hosted_corpus"),
+                "retrieval_mode_used": res.get("retrieval_mode_used", "hosted_passages"),
+                "context": res.get("context", []),
+            }
+        except Exception as e:
+            return {
+                "status": "error",
+                "engine": "hosted_corpus",
+                "latency_ms": round((time.time() - t0) * 1000, 1),
+                "error": str(e),
+            }
+
     # Run concurrently via asyncio.gather!
-    turath_res, mongo_res = await asyncio.gather(
+    turath_res, mongo_res, hosted_corpus_res = await asyncio.gather(
         run_turath(),
         run_mongo(),
+        run_hosted_corpus(),
         return_exceptions=False
     )
 
@@ -280,7 +352,8 @@ async def compare_both_engines(req: CompareQueryRequest):
         "winner_speed": winner,
         "speedup_percentage": speedup_pct,
         "turath": turath_res,
-        "mongo": mongo_res
+        "mongo": mongo_res,
+        "hosted_corpus": hosted_corpus_res,
     }
 
 

@@ -5,6 +5,7 @@ Manages the runtime RAG engine selection for Zad-AI:
 1. "turath" : Turath Stateless Multi-Cluster RAG (0% Mongo footprint, live CDN parents).
 2. "mongo"  : Classic Multi-Cluster MongoDB + Qdrant RAG.
 3. "auto"   : Smart Hybrid Auto-Router (Turath primary, Mongo automatic fallback on error/empty).
+4. "hosted_corpus" : Provider-neutral hosted corpus retrieval (temporary read-through path).
 
 Persists the selected engine mode across server restarts via runtime_config.json.
 """
@@ -20,9 +21,9 @@ logger = logging.getLogger(__name__)
 CONFIG_FILE = Path(__file__).resolve().parent / "engine_runtime_config.json"
 
 DEFAULT_MODE = "auto"
-VALID_MODES = ["auto", "turath", "mongo"]
+VALID_MODES = ["auto", "turath", "mongo", "hosted_corpus"]
 
-VALID_RETRIEVAL_MODES = ["parent", "child_windows"]
+VALID_RETRIEVAL_MODES = ["parent", "child_windows", "hosted_passages"]
 
 
 def _default_engine_mode() -> str:
@@ -116,6 +117,8 @@ class EngineRuntimeManager:
             return "النظام الجديد: استرجاع النوافذ الفرعية من مجموعات new-schema مع توسيع الـ agent"
         if mode == "parent":
             return "النظام القديم: جلب الأبواب الكاملة (Mongo + parent) مع المجموعات القديمة في المسار القديم"
+        if mode == "hosted_passages":
+            return "مسار الاسترجاع من المستودع المستضاف: جلب المقاطع العربية مع سياقها وصفحاتها المطبوعة"
         return ""
 
     def set_mode(self, mode: str) -> Dict[str, Any]:
@@ -158,6 +161,8 @@ class EngineRuntimeManager:
             return "مسار تراث السحابي اللحظي (Turath Stateless RAG) - 0% استهلاك لمونجو مع سحب مباشر من CDN"
         elif mode == "mongo":
             return "مسار مونجو الكلاسيكي (Mongo Enterprise RAG) - استعلام الكلاسترات الـ 12"
+        elif mode == "hosted_corpus":
+            return "مسار المستودع المستضاف (Hosted Corpus) - استرجاع مقاطع نصية مع سياقها من مصدر خارجي مُدار"
         elif mode == "auto":
             return "الوضع الهجين الذكي (Smart Auto-Router) - تراث هو الأساسي ومونجو بديل تلقائي عند الطوارئ"
         return ""
@@ -172,6 +177,7 @@ class EngineRuntimeManager:
             "description": self._get_mode_description(self._mode),
             "is_mongo_active": self._mode in ["mongo", "auto"],
             "is_turath_active": self._mode in ["turath", "auto"],
+            "is_hosted_corpus_active": self._mode in ["hosted_corpus", "auto"],
             "use_reranker": self._use_reranker
         }
 

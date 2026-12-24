@@ -111,6 +111,11 @@ async def lifespan(app: FastAPI):
             active_mode.upper(),
         )
         asyncio.create_task(retrieval_service.warm_up_all())
+    elif active_mode == "hosted_corpus":
+        logger.info(
+            "[Startup] Hosted corpus mode active (no MongoDB warmup) | engine=%s",
+            active_mode.upper(),
+        )
     else:
         logger.info(
             "[Startup] Turath stateless mode active (no MongoDB warmup) | engine=%s",
@@ -126,6 +131,14 @@ async def lifespan(app: FastAPI):
 
     logger.info("[Shutdown] Zad-AI RAG backend stopping")
     mongo_pool.close_all()
+    try:
+        from services.ai_rag_engine.app.integrations.hosted_corpus import (
+            close_hosted_corpus_client,
+        )
+
+        await close_hosted_corpus_client()
+    except Exception:
+        pass
 
 app = FastAPI(title="Zad-AI RAG API", version="1.0.0", lifespan=lifespan)
 app.add_middleware(RequestAuditMiddleware)

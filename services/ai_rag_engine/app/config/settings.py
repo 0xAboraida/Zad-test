@@ -179,6 +179,27 @@ class Settings(BaseSettings):
     SALAFI_DAWAH_MAX_RESULTS: int = Field(6)
     SALAFI_DAWAH_CHUNK_WORDS: int = Field(300)
     SALAFI_DAWAH_OVERLAP_WORDS: int = Field(50)
+
+    # Hosted corpus retrieval path (temporary external passage source).
+    # Disabled by default; requires an explicit flag and a server-side key.
+    HOSTED_CORPUS_ENABLED: bool = Field(False)
+    HOSTED_CORPUS_API_KEY: str = os.getenv(
+        "HOSTED_CORPUS_API_KEY",
+        os.getenv("QAF_API_KEY", ""),
+    )
+    HOSTED_CORPUS_BASE_URL: str = os.getenv(
+        "HOSTED_CORPUS_BASE_URL",
+        "https://api.qaf.ai/v1",
+    )
+    HOSTED_CORPUS_TIMEOUT_SECONDS: float = Field(12.0)
+    HOSTED_CORPUS_MAX_RETRIES: int = Field(2)
+    HOSTED_CORPUS_CACHE_TTL_SECONDS: int = Field(600)
+    HOSTED_CORPUS_LOOKUP_TTL_SECONDS: int = Field(86400)
+    HOSTED_CORPUS_TOP_K: int = Field(6)
+    HOSTED_CORPUS_SEARCH_LIMIT: int = Field(12)
+    HOSTED_CORPUS_EXPAND_RADIUS: int = Field(1)
+    HOSTED_CORPUS_EXPAND_TOP_N: int = Field(4)
+    HOSTED_CORPUS_LOCALE: str = Field("ar")
     
     # Enable Fuzzy Matching for Book Titles extracted by the LLM
     ENABLE_FUZZY_BOOK_MATCH: bool = Field(True)

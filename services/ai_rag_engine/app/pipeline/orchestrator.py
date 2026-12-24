@@ -477,6 +477,48 @@ class PipelineOrchestrator:
         return runtime_mode if runtime_mode in VALID_RETRIEVAL_MODES else "child_windows"
 
     @staticmethod
+    def _hosted_corpus_ready() -> bool:
+        from services.ai_rag_engine.app.integrations.hosted_corpus import (
+            is_hosted_corpus_available,
+        )
+
+        return is_hosted_corpus_available()
+
+    async def _retrieve_via_hosted_corpus(
+        self,
+        queries: List[str],
+        domain: str,
+        madhhab: Optional[str] = None,
+        author: Optional[Any] = None,
+        source_book: Optional[Any] = None,
+        multi_filters: Optional[List[Dict[str, Any]]] = None,
+        custom_filters: Optional[Dict[str, Any]] = None,
+        genres: Optional[Any] = None,
+        top_k: Optional[int] = None,
+    ) -> List[Any]:
+        """Retrieves provider-neutral hosted passages (read-through, no local store)."""
+        try:
+            from services.ai_rag_engine.app.integrations.hosted_corpus import (
+                get_hosted_corpus_retriever,
+            )
+
+            retriever = get_hosted_corpus_retriever()
+            return await retriever.retrieve(
+                queries=queries,
+                domain=domain,
+                madhhab=madhhab,
+                author=author,
+                source_book=source_book,
+                multi_filters=multi_filters,
+                custom_filters=custom_filters,
+                genres=genres,
+                top_k=top_k,
+            )
+        except Exception as e:
+            logger.error(f"[Orchestrator] Hosted corpus retrieval error: {e}", exc_info=True)
+            raise
+
+    @staticmethod
     def _resolve_source_scope_collection(source_scope: Optional[str]) -> Optional[str]:
         """Maps an explicit retrieval ``source_scope`` to its Qdrant collection.
 
@@ -537,24 +579,75 @@ class PipelineOrchestrator:
         preferred_engine: Optional[str] = None,
         retrieval_mode: Optional[str] = None,
         source_scope: Optional[str] = None,
+        genres: Optional[Any] = None,
     ) -> Tuple[List[Any], str, str]:
         active_mode = (preferred_engine or engine_manager.get_mode()).lower().strip()
         resolved_retrieval_mode = self._resolve_retrieval_mode(retrieval_mode)
         scoped_collection = self._resolve_source_scope_collection(source_scope)
 
         if scoped_collection:
+            scoped_mode = (
+                resolved_retrieval_mode
+                if resolved_retrieval_mode in ("parent", "child_windows")
+                else "child_windows"
+            )
             flow.line(
-                f"route          : SCOPED TURATH | collection={scoped_collection} | mode={resolved_retrieval_mode}"
+                f"route          : SCOPED TURATH | collection={scoped_collection} | mode={scoped_mode}"
             )
             parents = await self._retrieve_via_turath(
                 queries=search_queries,
                 domain=domain,
                 madhhab=global_madhhab,
                 multi_filters=multi_filters,
-                retrieval_mode=resolved_retrieval_mode,
+                retrieval_mode=scoped_mode,
                 target_collection=scoped_collection,
             )
-            return parents, "turath", resolved_retrieval_mode
+            return parents, "turath", scoped_mode
+
+        hosted_requested = (
+            active_mode == "hosted_corpus"
+            or (
+                resolved_retrieval_mode == "hosted_passages"
+                and active_mode != "mongo"
+            )
+        )
+        if hosted_requested:
+            if self._hosted_corpus_ready():
+                flow.line(
+                    f"route          : HOSTED CORPUS (passages) | engine={active_mode} | mode=hosted_passages"
+                )
+                try:
+                    parents = await self._retrieve_via_hosted_corpus(
+                        queries=search_queries,
+                        domain=domain,
+                        madhhab=global_madhhab,
+                        multi_filters=multi_filters,
+                        genres=genres,
+                    )
+                    if parents:
+                        return parents, "hosted_corpus", "hosted_passages"
+                    flow.note("Hosted corpus returned 0 results -> automatic fallback")
+                except Exception as err:
+                    flow.note(
+                        f"Hosted corpus error ({type(err).__name__}: {redact_api_keys(err)}) -> automatic fallback"
+                    )
+            else:
+                flow.note("Hosted corpus is disabled or not configured -> automatic fallback")
+
+            runtime_mode = str(engine_manager.get_retrieval_mode() or "").strip().lower()
+            fallback_mode = (
+                runtime_mode if runtime_mode in ("parent", "child_windows") else "child_windows"
+            )
+            fallback_engine = "mongo" if active_mode == "mongo" else "auto"
+            return await self._run_retrieval_by_mode(
+                search_queries=search_queries,
+                domain=domain,
+                global_madhhab=global_madhhab,
+                multi_filters=multi_filters,
+                preferred_engine=fallback_engine,
+                retrieval_mode=fallback_mode,
+                source_scope=source_scope,
+            )
 
         if active_mode == "turath":
             flow.line(f"route          : TURATH STATELESS (0% Mongo) | mode={resolved_retrieval_mode}")
@@ -713,6 +806,7 @@ class PipelineOrchestrator:
         retrieval_mode: Optional[str] = None,
         book_id: Optional[int] = None,
         source_scope: Optional[str] = None,
+        genres: Optional[Any] = None,
     ) -> AsyncGenerator[dict, None]:
         """Streams real-time pipeline stages, retrieved source book titles, and LLM tokens."""
         global_start_time = time.time()
@@ -818,6 +912,7 @@ class PipelineOrchestrator:
                 preferred_engine=preferred_engine,
                 retrieval_mode=retrieval_mode,
                 source_scope=source_scope,
+                genres=genres,
             )
 
             fatwa_parents = await self._retrieve_fatwa_parents(
@@ -930,6 +1025,7 @@ class PipelineOrchestrator:
         retrieval_mode: Optional[str] = None,
         book_id: Optional[int] = None,
         source_scope: Optional[str] = None,
+        genres: Optional[Any] = None,
     ) -> dict:
         global_start_time = time.time()
         flow.stage(1, 8, "QUESTION INTAKE & MEMORY")
@@ -1021,6 +1117,7 @@ class PipelineOrchestrator:
                 preferred_engine=preferred_engine,
                 retrieval_mode=retrieval_mode,
                 source_scope=source_scope,
+                genres=genres,
             )
 
             fatwa_parents = await self._retrieve_fatwa_parents(
@@ -1105,7 +1202,13 @@ class PipelineOrchestrator:
             }
 
     async def retrieve_chunks_for_voice(
-        self, query: str, domain: str, session_id: Optional[Union[int, str]] = None, preferred_engine: Optional[str] = None
+        self,
+        query: str,
+        domain: str,
+        session_id: Optional[Union[int, str]] = None,
+        preferred_engine: Optional[str] = None,
+        retrieval_mode: Optional[str] = None,
+        genres: Optional[Any] = None,
     ) -> dict:
         """
         Voice-optimized retrieval: runs Steps 1 & 2 only (no local LLM generation).
@@ -1215,12 +1318,51 @@ class PipelineOrchestrator:
                     custom_filters["metadata.book_title"] = source_book_filter
 
             active_mode = (preferred_engine or engine_manager.get_mode()).lower().strip()
-            if active_mode == "turath":
+            runtime_retrieval_mode = str(engine_manager.get_retrieval_mode() or "").strip().lower()
+            requested_retrieval_mode = str(retrieval_mode or "").strip().lower()
+            effective_retrieval_mode = (
+                requested_retrieval_mode
+                if requested_retrieval_mode in VALID_RETRIEVAL_MODES
+                else runtime_retrieval_mode
+            )
+            hosted_requested = (
+                active_mode == "hosted_corpus"
+                or (
+                    effective_retrieval_mode == "hosted_passages"
+                    and active_mode != "mongo"
+                )
+            )
+            parents: List[Any] = []
+            used_hosted = False
+            if hosted_requested:
+                if self._hosted_corpus_ready():
+                    logger.info("[Voice-Retrieval] Using Hosted Corpus Engine")
+                    try:
+                        parents = await self._retrieve_via_hosted_corpus(
+                            queries=search_queries,
+                            domain=domain,
+                            madhhab=madhhab_filter,
+                            author=author_filter,
+                            source_book=source_book_filter,
+                            custom_filters=custom_filters if custom_filters else None,
+                            genres=genres,
+                        )
+                        used_hosted = bool(parents)
+                    except Exception as ve:
+                        logger.warning(
+                            "[Voice-Retrieval] Hosted corpus error (%s). Fallback to current path!",
+                            type(ve).__name__,
+                        )
+                else:
+                    logger.info(
+                        "[Voice-Retrieval] Hosted corpus disabled/unconfigured. Fallback to current path!"
+                    )
+            if not used_hosted and active_mode == "turath":
                 logger.info("[Voice-Retrieval] ⚡ Using Turath Stateless Engine")
                 parents = await self._retrieve_via_turath(
                     queries=search_queries, domain=domain, madhhab=madhhab_filter, author=author_filter, source_book=source_book_filter
                 )
-            elif active_mode == "mongo":
+            elif not used_hosted and active_mode == "mongo":
                 logger.info("[Voice-Retrieval] 🍃 Using Mongo Hybrid Engine")
                 parents = await self.retrieval_service.retrieve_multi(
                     queries=search_queries, 
@@ -1228,7 +1370,7 @@ class PipelineOrchestrator:
                     madhhab=madhhab_filter,
                     custom_filters=custom_filters if custom_filters else None
                 )
-            else:  # "auto"
+            elif not used_hosted:  # "auto" or hosted fallback
                 logger.info("[Voice-Retrieval] 🛡️ Using Auto-Router (Turath primary, Mongo fallback)")
                 try:
                     parents = await self._retrieve_via_turath(
