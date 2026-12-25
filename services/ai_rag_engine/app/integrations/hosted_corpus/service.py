@@ -136,6 +136,9 @@ def build_hosted_window(
     score: float = 0.0,
     domain: str = "",
     madhhab: str = "",
+    expansion_direction: str = "-",
+    expansion_steps: int = 0,
+    expansion_reason: str = "",
 ) -> RetrievedWindow:
     """Converts a hosted passage (optionally with neighbours) to a window."""
     passages = [p for p in (ordered_passages or [center]) if p is not None]
@@ -212,6 +215,9 @@ def build_hosted_window(
         "engine": ENGINE_NAME,
         "retrieval_mode": RETRIEVAL_MODE_NAME,
         "source_type": "book",
+        "expansion_direction": expansion_direction or "-",
+        "expansion_steps": int(expansion_steps or 0),
+        "expansion_reason": expansion_reason or "",
     }
 
     neighbor_ids = [p.id for p in passages if p.id and p.id != center.id]
@@ -228,6 +234,29 @@ def build_hosted_window(
         snippet=snippet,
         neighbor_chunk_ids=neighbor_ids,
     )
+
+
+def _slice_ordered_passages(
+    center: HostedPassage,
+    ordered: List[HostedPassage],
+    direction: str,
+    steps: int,
+) -> List[HostedPassage]:
+    if not ordered:
+        return [center]
+    center_idx = next((i for i, p in enumerate(ordered) if p.id == center.id), None)
+    if center_idx is None:
+        return ordered
+    max_steps = max(1, int(steps or 1))
+    if direction == "prev":
+        start = max(0, center_idx - max_steps)
+        return ordered[start : center_idx + 1]
+    if direction == "next":
+        end = min(len(ordered), center_idx + max_steps + 1)
+        return ordered[center_idx:end]
+    start = max(0, center_idx - max_steps)
+    end = min(len(ordered), center_idx + max_steps + 1)
+    return ordered[start:end]
 
 
 _MADHHAB_TO_GENRE: Dict[str, str] = {
@@ -447,19 +476,104 @@ class HostedCorpusRetriever:
         expand_top_n = max(0, _as_int(getattr(settings, "HOSTED_CORPUS_EXPAND_TOP_N", 8), 8))
         expand_radius = max(0, min(5, _as_int(getattr(settings, "HOSTED_CORPUS_EXPAND_RADIUS", 1), 1)))
         details_enabled = expand_top_n > 0
+
+        decision_map: Dict[str, Dict[str, Any]] = {}
+        agent_degraded = False
+        if details_enabled and ranked:
+            try:
+                from services.ai_rag_engine.app.turath_rag.retrieval.expansion_agent import (
+                    ChildWindowExpansionAgent,
+                )
+
+                agent = getattr(self, "_expansion_agent", None)
+                if agent is None:
+                    agent = ChildWindowExpansionAgent()
+                    self._expansion_agent = agent
+                eval_chunks = [
+                    {
+                        "chunk_id": str(p.id),
+                        "metadata": {"book_title": (p.book_title_ar or p.book_title or "").strip()},
+                        "chapter_title": "",
+                        "start_page": p.page_number,
+                        "content": _passage_text(p),
+                    }
+                    for _, p in ranked
+                ]
+                agent_query = " | ".join(
+                    " ".join(str(q or "").split()) for q in (queries or []) if str(q or "").strip()
+                )[:500]
+                decision_map = await agent.decide_round(
+                    query=agent_query,
+                    chunks=eval_chunks,
+                    round_num=1,
+                )
+                decision_counts: Dict[str, int] = {}
+                fallback_flags: set[str] = set()
+                for dec in decision_map.values():
+                    dkey = str(dec.get("direction", "keep"))
+                    decision_counts[dkey] = decision_counts.get(dkey, 0) + 1
+                    rkey = str(dec.get("reason") or "")
+                    if rkey.startswith(("agent_unavailable", "missing_decision")):
+                        fallback_flags.add(rkey)
+                agent_degraded = len(fallback_flags) == len(ranked)
+                flow.line(
+                    f"exp-agent r1   : evaluated={len(eval_chunks)} | decisions={decision_counts}"
+                    + (f" | degraded={sorted(fallback_flags)}" if fallback_flags else "")
+                )
+            except Exception as exc:
+                agent_degraded = True
+                logger.warning("[HostedCorpus] Expansion agent failed, falling back to radius=%d: %s", expand_radius, exc)
+                flow.note(f"expansion agent failed ({type(exc).__name__}) -> fallback radius={expand_radius}")
+
+        dropped_ids: set[str] = set()
+        if decision_map and not agent_degraded:
+            for cid, dec in decision_map.items():
+                if dec.get("direction") == "drop":
+                    dropped_ids.add(cid)
+            # Guardrail: keep at least top 2 chunks if agent drops too aggressively
+            if len(ranked) - len(dropped_ids) < min(2, len(ranked)):
+                for _, p in ranked[: min(2, len(ranked))]:
+                    dropped_ids.discard(str(p.id))
+
         windows: List[RetrievedWindow] = []
         for index, (score, passage) in enumerate(ranked):
+            dec = decision_map.get(str(passage.id), {})
+            dec_dir = str(dec.get("direction") or "-")
+            dec_steps = int(dec.get("steps") or 0)
+            dec_reason = str(dec.get("reason") or "")
+
+            if str(passage.id) in dropped_ids:
+                book_lbl = (passage.book_title_ar or passage.book_title or "غير محدد").strip()
+                flow.line(
+                    f"exp-agent drop : [{book_lbl}] page={passage.page_number or '-'} | سبب التوسيع: {dec_reason[:140]}"
+                )
+                continue
+
             center = passage
             ordered: Optional[List[HostedPassage]] = None
-            if details_enabled and index < expand_top_n:
+            fetch_radius = 0
+            if details_enabled:
+                if not agent_degraded and dec_dir in ("prev", "next", "both") and dec_steps > 0:
+                    fetch_radius = max(1, min(5, dec_steps))
+                elif (agent_degraded or dec_dir == "-") and index < expand_top_n:
+                    fetch_radius = expand_radius
+                    if dec_dir == "-" or dec_reason.startswith(("agent_unavailable", "missing_decision")):
+                        dec_dir = "both"
+                        dec_steps = expand_radius
+
+            if details_enabled and fetch_radius > 0:
                 try:
                     detail: HostedPassageDetail = await self.provider.get_passage(
                         passage.id,
-                        radius=expand_radius,
+                        radius=fetch_radius,
                         locale=self._locale(),
                     )
                     center = detail.center if detail.center.id else passage
-                    ordered = list(detail.ordered)
+                    raw_ordered = list(detail.ordered)
+                    if not agent_degraded and dec_dir in ("prev", "next", "both"):
+                        ordered = _slice_ordered_passages(center, raw_ordered, dec_dir, fetch_radius)
+                    else:
+                        ordered = raw_ordered
                 except (HostedCorpusRateLimitError, HostedCorpusAuthError) as exc:
                     logger.warning(
                         "[HostedCorpus] Context expansion stopped, using search passages only: %s",
@@ -475,6 +589,9 @@ class HostedCorpusRetriever:
                     score=score,
                     domain=domain or "",
                     madhhab=madhhab or "",
+                    expansion_direction=dec_dir,
+                    expansion_steps=dec_steps,
+                    expansion_reason=dec_reason,
                 )
             )
 
