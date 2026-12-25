@@ -728,7 +728,37 @@ class PipelineOrchestrator:
         response_mode: str,
     ) -> Tuple[Optional[dict], List[str], List[Dict[str, Any]], Optional[str]]:
         has_explicit_filters = getattr(classification, "has_filters", False)
-        if not has_explicit_filters:
+        normalized_q = " ".join(str(query or "").split())
+        asks_four_madhhabs = any(
+            kw in normalized_q
+            for kw in (
+                "المذاهب الأربعة",
+                "المذاهب الاربعة",
+                "المذاهب الاربعه",
+                "الأئمة الأربعة",
+                "الائمة الاربعة",
+                "الائمه الاربعه",
+            )
+        )
+        if asks_four_madhhabs and domain == "فقه":
+            base_sq = classification.search_query if classification.search_query else normalized_q
+            madhhab_specs = [
+                ("الحنفي", "عند الحنفية"),
+                ("المالكي", "عند المالكية"),
+                ("الشافعي", "عند الشافعية"),
+                ("الحنبلي", "عند الحنابلة"),
+            ]
+            search_queries = [f"{base_sq} {suffix}".strip() for _, suffix in madhhab_specs]
+            multi_filters = [{"madhhab": m_name} for m_name, _ in madhhab_specs]
+            flow.line("plan           : MULTI-MADHHAB FAN-OUT (4 balanced madhhab queries)")
+            flow.line(f"search queries : {len(search_queries)} | base={' '.join(str(base_sq).split())[:160]}")
+            return None, search_queries, multi_filters, None
+
+        is_comparative = any(
+            kw in normalized_q
+            for kw in ("الفرق بين", "مقارنة", "قارن بين", "أوجه الشبه", "الخلاف بين", "آراء الفقهاء")
+        )
+        if not has_explicit_filters and not is_comparative:
             rewritten_sq = classification.search_query if classification.search_query else query
             flow.line("plan           : FAST PATH (no explicit filters; LLM-2 preprocessing bypassed)")
             flow.line(f"search query   : {' '.join(str(rewritten_sq).split())[:220]}")

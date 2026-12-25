@@ -230,6 +230,22 @@ def build_hosted_window(
     )
 
 
+_MADHHAB_TO_GENRE: Dict[str, str] = {
+    "حنفي": "hanafi-fiqh",
+    "الحنفي": "hanafi-fiqh",
+    "المذهب الحنفي": "hanafi-fiqh",
+    "مالكي": "maliki-fiqh",
+    "المالكي": "maliki-fiqh",
+    "المذهب المالكي": "maliki-fiqh",
+    "شافعي": "shafii-fiqh",
+    "الشافعي": "shafii-fiqh",
+    "المذهب الشافعي": "shafii-fiqh",
+    "حنبلي": "hanbali-fiqh",
+    "الحنبلي": "hanbali-fiqh",
+    "المذهب الحنبلي": "hanbali-fiqh",
+}
+
+
 class HostedCorpusRetriever:
     """Search/read-through retriever over a hosted corpus provider."""
 
@@ -249,8 +265,8 @@ class HostedCorpusRetriever:
         return "en" if raw == "en" else "ar"
 
     def _search_limit(self, top_k: int) -> int:
-        configured = _as_int(getattr(settings, "HOSTED_CORPUS_SEARCH_LIMIT", 12), 12)
-        return max(1, min(20, max(top_k, configured)))
+        configured = _as_int(getattr(settings, "HOSTED_CORPUS_SEARCH_LIMIT", 20), 20)
+        return max(1, min(25, max(top_k, configured)))
 
     async def _lookup_top(self, kind: str, name: str) -> Optional[Dict[str, Any]]:
         query = " ".join(str(name or "").split())[:200]
@@ -368,7 +384,7 @@ class HostedCorpusRetriever:
         if not self.provider.is_configured:
             return []
         t0 = time.time()
-        configured_top_k = _as_int(getattr(settings, "HOSTED_CORPUS_TOP_K", 6), 6)
+        configured_top_k = _as_int(getattr(settings, "HOSTED_CORPUS_TOP_K", 15), 15)
         final_top_k = max(1, min(20, _as_int(top_k, configured_top_k) if top_k is not None else configured_top_k))
         limit = self._search_limit(final_top_k)
 
@@ -393,6 +409,11 @@ class HostedCorpusRetriever:
                 q_filters["genres"] = normalize_genres(
                     [*existing_genres, *selected_genres]
                 )
+            elif not q_filters.get("genres") and not q_filters.get("genre"):
+                q_madhhab = str(q_filters.get("madhhab") or madhhab or "").strip()
+                mapped_genre = _MADHHAB_TO_GENRE.get(q_madhhab)
+                if mapped_genre:
+                    q_filters["genres"] = [mapped_genre]
             filters, forced_book_id = await self._resolve_filters(q_filters, author, source_book)
 
             passages = await self._search_cached(query, limit=limit, filters=filters)
@@ -423,7 +444,7 @@ class HostedCorpusRetriever:
             reverse=True,
         )[:final_top_k]
 
-        expand_top_n = max(0, _as_int(getattr(settings, "HOSTED_CORPUS_EXPAND_TOP_N", 4), 4))
+        expand_top_n = max(0, _as_int(getattr(settings, "HOSTED_CORPUS_EXPAND_TOP_N", 8), 8))
         expand_radius = max(0, min(5, _as_int(getattr(settings, "HOSTED_CORPUS_EXPAND_RADIUS", 1), 1)))
         details_enabled = expand_top_n > 0
         windows: List[RetrievedWindow] = []

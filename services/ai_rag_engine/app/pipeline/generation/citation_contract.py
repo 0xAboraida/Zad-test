@@ -88,6 +88,8 @@ def _normalize_answer(text: str) -> str:
     # ensure a space after heading hashes so Markdown renders them as headings.
     text = re.sub(r"(?<=[^\s#])(#{1,4})(?=[ \t]*[0-9\u0600-\u06FF])", r"\n\n\1", text)
     text = re.sub(r"^(#{1,4})(?=[0-9\u0600-\u06FF])", r"\1 ", text, flags=re.MULTILINE)
+    # Remove orphan punctuation lines left behind after stripping [[cite:...]] after quote blocks.
+    text = re.sub(r"([@%&$^])\s*\n+[ \t]*[.،؛]+\s*$", r"\1", text, flags=re.MULTILINE)
     text = re.sub(r"[ \t]+\n", "\n", text).strip()
     return re.sub(r"\n(?:[ \t]*\n){2,}", "\n\n", text)
 

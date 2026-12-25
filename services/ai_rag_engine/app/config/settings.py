@@ -109,10 +109,10 @@ class Settings(BaseSettings):
 
     # ── GOOGLE ──────────────────────────────────────────────────────────────────
     GOOGLE_API_KEYS: str = os.getenv("GOOGLE_API_KEYS", "")
-    LLM_MODEL_NAME: str = os.getenv("LLM_MODEL_NAME", "gemini-flash-lite-latest")
+    LLM_MODEL_NAME: str = os.getenv("LLM_MODEL_NAME", "gemini-2.5-flash")
     GEMINI_FALLBACK_MODELS: str = os.getenv(
         "GEMINI_FALLBACK_MODELS",
-        "gemini-flash-lite-latest,gemini-3.1-flash-lite",
+        "gemini-2.5-flash,gemini-2.5-flash-lite,gemini-flash-lite-latest",
     )
     LLM_TEMPERATURE: float = float(os.getenv("LLM_TEMPERATURE", "0.2"))
 
@@ -195,10 +195,10 @@ class Settings(BaseSettings):
     HOSTED_CORPUS_MAX_RETRIES: int = Field(2)
     HOSTED_CORPUS_CACHE_TTL_SECONDS: int = Field(600)
     HOSTED_CORPUS_LOOKUP_TTL_SECONDS: int = Field(86400)
-    HOSTED_CORPUS_TOP_K: int = Field(6)
-    HOSTED_CORPUS_SEARCH_LIMIT: int = Field(12)
+    HOSTED_CORPUS_TOP_K: int = Field(15)
+    HOSTED_CORPUS_SEARCH_LIMIT: int = Field(20)
     HOSTED_CORPUS_EXPAND_RADIUS: int = Field(1)
-    HOSTED_CORPUS_EXPAND_TOP_N: int = Field(4)
+    HOSTED_CORPUS_EXPAND_TOP_N: int = Field(8)
     HOSTED_CORPUS_LOCALE: str = Field("ar")
     
     # Enable Fuzzy Matching for Book Titles extracted by the LLM
